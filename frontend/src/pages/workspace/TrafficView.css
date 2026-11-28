@@ -1,0 +1,170 @@
+.traffic-page, .traffic-form {
+  display: grid;
+  gap: 24px;
+  min-width: 0;
+}
+
+.traffic-page .view-heading {
+  border-bottom: 1px solid var(--subtle);
+  padding-bottom: 8px;
+}
+.traffic-page .console-heading-copy p { font-size: .82rem; }
+.traffic-page .view-heading .button { font-weight: 700; text-transform: uppercase; }
+.traffic-next {
+  min-height: 42px;
+  padding: 9px 12px;
+  border: 1px solid var(--subtle);
+  font-size: .8rem;
+}
+.traffic-next a { font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
+.app-shell .traffic-page .traffic-loopback {
+  padding: 12px;
+  border-width: 2px;
+  border-radius: 0;
+  font-size: .76rem;
+}
+.app-shell[data-theme="light"] .traffic-loopback {
+  background: #fffae9;
+  border-color: #df8a08;
+  color: #743a09;
+}
+
+.traffic-panels { margin: 0; padding: 0; border: 0; min-width: 0; }
+.traffic-column { display: grid; align-content: start; gap: 16px; }
+.app-shell .traffic-column h2 {
+  font-size: .95rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+.app-shell .traffic-column h3 { font-size: .8rem; font-weight: 700; text-transform: uppercase; }
+.traffic-control, .traffic-box { display: grid; gap: 5px; min-width: 0; }
+.traffic-duration { gap: 9px; }
+.traffic-box {
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--subtle);
+  border-radius: 16px;
+  background: var(--surface);
+}
+.traffic-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.traffic-options-four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.app-shell .traffic-page .traffic-options button:not(.quiet) {
+  padding-inline: 5px;
+  line-height: 1.2;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.app-shell .traffic-page .traffic-modes button:not(.quiet) {
+  min-height: 48px;
+  background: var(--field);
+  border-color: var(--line);
+  font-size: .94rem;
+  text-transform: none;
+}
+.app-shell .traffic-page .traffic-modes button[aria-pressed="true"] {
+  background: var(--nav-active);
+  border-color: transparent;
+  color: var(--nav-active-text);
+}
+.traffic-page :is(.traffic-stops, .traffic-control, .traffic-cache) p { font-size: .7rem; }
+.traffic-schedule { gap: 8px; }
+.app-shell .traffic-schedule h3, .traffic-schedule .section-title strong {
+  font-size: .71rem;
+  font-weight: 700;
+  letter-spacing: .035em;
+  text-transform: uppercase;
+}
+.traffic-schedule .mono { font-size: .74rem; }
+.traffic-schedule .split-rows { gap: 4px; }
+.traffic-schedule .split-rows dt { color: var(--text); font-size: inherit; }
+
+.traffic-cap, .traffic-name-source {
+  display: inline-block;
+  padding: 3px 7px;
+  border: 1px solid var(--subtle);
+  font-weight: 800;
+  line-height: 1.25;
+  text-transform: uppercase;
+}
+.traffic-cap { background: var(--accent); color: var(--button-text); font-size: .74rem; }
+.app-shell .traffic-page .ram-presets button:not(.quiet) { min-height: 42px; gap: 3px; font-size: .69rem; }
+.ram-presets button:not(.primary) small { color: var(--muted); }
+.traffic-custom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-top: 3px;
+}
+.traffic-custom small { font-size: .65rem; }
+.app-shell .traffic-page .traffic-number {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  font-size: .7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.app-shell .traffic-page .traffic-number input {
+  width: 96px;
+  min-height: 26px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: .75rem;
+  font-weight: 700;
+}
+.app-shell .traffic-vu-values input { width: 80px; min-height: 23px; text-align: center; }
+.traffic-vu-values { gap: 6px; }
+.traffic-cache { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; }
+.app-shell .traffic-cache button:not(.quiet) {
+  min-width: 82px;
+  min-height: 26px;
+  padding-block: 3px;
+  border-radius: 999px;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+.app-shell[data-theme="light"] .traffic-cache .cache-on { background: #007c5b; }
+.app-shell[data-theme="light"] .traffic-cache .cache-on:hover:not(:disabled) { background: var(--success); }
+.traffic-resource { gap: 4px; }
+.traffic-resource .divided { padding-bottom: 4px; }
+.traffic-resource dl { gap: 4px; }
+.traffic-resource dt { color: var(--text); font-size: inherit; }
+.traffic-resource dd { text-align: end; }
+.traffic-resource dl > div:nth-child(-n+2) dd { font-weight: 700; }
+.traffic-resource dl > div:nth-child(n+3) { font-size: .7rem; }
+.traffic-resource dl > div:nth-child(n+3) dt { color: var(--muted); }
+.traffic-resource .traffic-fit { color: var(--success); font-weight: 700; }
+.traffic-advanced summary { width: fit-content; color: var(--muted); cursor: pointer; font-size: .74rem; }
+.traffic-advanced .traffic-box { margin-top: 8px; }
+
+.app-shell .traffic-page .traffic-project { padding: 12px; }
+.traffic-project label { font-weight: 700; text-transform: uppercase; }
+.traffic-name-source {
+  margin-inline-start: 5px;
+  padding: 2px 6px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  font-size: .62rem;
+}
+.app-shell .traffic-project input { min-height: 30px; font-size: .76rem; font-weight: 400; }
+.traffic-launch-status { font-size: .82rem; font-weight: 700; }
+.traffic-save {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--subtle);
+}
+.app-shell .traffic-save button:not(.quiet) { min-height: 42px; font-weight: 750; text-transform: uppercase; }
+.app-shell .traffic-save .primary:disabled { background: var(--surface); border-color: var(--subtle); color: var(--muted); }
+
+@media (max-width: 760px) {
+  .traffic-page, .traffic-form { gap: 16px; }
+}
+@media (max-width: 540px) {
+  .traffic-options-four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .traffic-save { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+}

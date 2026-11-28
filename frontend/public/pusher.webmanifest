@@ -1,0 +1,24 @@
+{
+  "id": "/",
+  "name": "Pusher Operator Console",
+  "short_name": "Pusher",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#291c35",
+  "background_color": "#f5f1ed",
+  "icons": [
+    {
+      "src": "/pusher-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pusher-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

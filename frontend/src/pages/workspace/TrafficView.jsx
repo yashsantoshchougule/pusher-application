@@ -1,0 +1,230 @@
+import { useState } from 'react';
+import { Feedback, Heading, useAction } from '../../components/ConsoleUI.jsx';
+import { formatMetric as metric, ramBudgetLimit, TRAFFIC_MODES, trafficFields, trafficSchedule, virtualUserLimit } from '../../lib/consoleState.js';
+import { api } from '../../lib/operatorApi.js';
+import './TrafficView.css';
+
+const PRIMARY_MODES = ['step_ramp', 'capacity_rush', 'steady_crowd'];
+const RAM_PRESETS = [250, 500, 1024, 2048, 4096];
+const DURATION_PRESETS = [[30, 'Default'], [60, 'Quick'], [180, 'Standard'], [300, 'Soak']];
+const ERROR_PRESETS = [[2, 'Strict'], [5, 'Standard'], [10, 'Relaxed']];
+const LATENCY_PRESETS = [1000, 1500, 2000, 5000];
+
+export default function TrafficView({ target, refreshTarget, traffic, setTraffic, trafficDraft, setTrafficDraft, isRunning, journey, verified, start, navigate, clonedTarget, setClonedTarget }) {
+  const action = useAction();
+  const [project, setProject] = useState(null);
+  const isSandbox = target.is_sandbox || (target.sandbox_url && (!target.target_url || target.sandbox_url === target.target_url));
+  const name = project ?? (target.project_name || (isSandbox ? 'Pusher Sandbox' : ''));
+  const autoName = project === null && isSandbox && name === 'Pusher Sandbox';
+
+  const { capacity } = traffic;
+  const { min: timeoutMin, max: timeoutMax } = capacity.request_timeout_bounds;
+  const ramMax = ramBudgetLimit(capacity);
+  const ramMin = capacity.min_ram_floor_mb;
+  const ram = Number(trafficDraft.ram_limit_mb);
+  const vus = Number(trafficDraft.virtual_users);
+  const vusMax = virtualUserLimit(capacity, ram);
+  const estimate = Math.ceil(capacity.base_engine_ram_mb + vus * capacity.ram_per_vu_mb);
+  const validSize = Number.isInteger(ram) && ram >= ramMin && Number.isInteger(vus) && vus >= 1;
+  let sizeStatus = 'Within host limit';
+  if (!validSize) sizeStatus = 'Enter RAM and VUs';
+  else if (ram > ramMax) sizeStatus = 'Above RAM limit';
+  else if (estimate > ram) sizeStatus = 'Over RAM budget';
+  else if (vus > vusMax) sizeStatus = 'Above VU cap';
+
+  const schedule = trafficSchedule(trafficDraft, capacity.traffic_schedule);
+  const modeLabel = trafficDraft.mode === 'step_ramp' ? 'Step-Ramp' : TRAFFIC_MODES[trafficDraft.mode];
+  const disabled = action.busy || isRunning || ramMax < ramMin || vusMax < 1;
+
+  function update(field, value) {
+    setTrafficDraft(current => ({ ...current, [field]: value }));
+  }
+
+  function commitRam(value) {
+    const budget = Number(value);
+    if (!Number.isInteger(budget) || budget < ramMin || budget > ramMax) return;
+    const cap = virtualUserLimit(capacity, budget);
+    setTrafficDraft(current => ({
+      ...current,
+      ram_limit_mb: budget,
+      virtual_users: Number(current.virtual_users) > cap ? cap : current.virtual_users,
+    }));
+  }
+
+  function number(field, min, max, step = 1, onBlur) {
+    return <input type="number" min={min} max={max} step={step} value={trafficDraft[field]}
+      onChange={event => update(field, event.target.value)} onBlur={onBlur} required />;
+  }
+
+  function choose(field, value, label, unavailable = false) {
+    const selected = String(trafficDraft[field]) === String(value);
+    return (
+      <button key={value} type="button" aria-pressed={selected} className={selected ? 'primary' : ''} disabled={unavailable}
+        onClick={() => field === 'ram_limit_mb' ? commitRam(value) : update(field, value)}>
+        {label}
+      </button>
+    );
+  }
+
+  function save(event) {
+    event.preventDefault();
+    const launch = event.nativeEvent.submitter?.value === 'launch';
+    if (disabled || (launch && !verified)) return;
+    void action.run(async () => {
+      const result = await api('/api/traffic/config', { method: 'POST', body: trafficFields(trafficDraft) });
+      setTraffic(result);
+      setTrafficDraft(trafficFields(result));
+      if (launch) await start(name, { runTraffic: result });
+      else if (name.trim() !== (target.project_name || '')) {
+        await api('/api/target/project-name', { method: 'PUT', body: { project_name: name.trim() } });
+        await refreshTarget();
+      }
+      setClonedTarget('');
+      navigate('dashboard');
+    });
+  }
+
+  return (
+    <div className="traffic-page">
+      <Heading title="Traffic setup" description="Configure virtual user progression curves, safety limits, and resource budgeting.">
+        <a className="button" href="#dashboard">← Back to dashboard</a>
+      </Heading>
+      <div className="traffic-next run-result">
+        <span><strong>Next run</strong> {journey.use_journey ? `${journey.steps.length} journey steps` : 'Single URL'}</span>
+        <a href="#journey">Open API Journey Builder</a>
+      </div>
+      {clonedTarget && <p className="notice word-break">Cloned traffic settings from {clonedTarget}. Review the draft and save it before using it with the current verified target.</p>}
+      {isSandbox && vus > 50 && (
+        <p className="notice warning mono traffic-loopback">
+          <strong>Loopback / single-host saturation warning</strong> · Running {metric(vus, ' VUs')} against a local sandbox shares CPU and event-loop time with the load engine.
+        </p>
+      )}
+      <form className="traffic-form" onSubmit={save} onInvalidCapture={event => {
+        const details = event.target.closest('details');
+        if (details) details.open = true;
+      }}>
+        <fieldset className="console-grid traffic-panels" aria-label="Traffic settings" disabled={action.busy}>
+          <section className="panel traffic-column">
+            <h2 className="divided">Traffic progression</h2>
+            <div className="traffic-control">
+              <h3>Mode:</h3>
+              <div className="traffic-options traffic-modes" role="group" aria-label="Traffic mode presets">
+                {PRIMARY_MODES.map(mode => choose('mode', mode, mode === 'step_ramp' ? 'Step-Ramp' : TRAFFIC_MODES[mode]))}
+              </div>
+            </div>
+            <div className="traffic-box traffic-schedule">
+              <div className="section-title"><h3>Traffic schedule</h3><strong>{modeLabel}</strong></div>
+              {schedule.length > 0 ? (
+                <>
+                  {trafficDraft.mode === 'step_ramp' && <p className="mono muted">{schedule.length} steps · {metric(schedule[0].end)}s/step · starts at Step 1 with {metric(schedule[0].vus, ' VUs')}</p>}
+                  <dl className="split-rows mono">
+                    {schedule.map(({ begin, end, vus: phaseVus, next }) => (
+                      <div key={begin}><dt>{metric(begin)}–{metric(end)} s</dt><dd>{metric(phaseVus)}{next && next !== phaseVus ? ' → ' + metric(next) : ''} VUs</dd></div>
+                    ))}
+                  </dl>
+                </>
+              ) : <p className="muted">Enter a valid duration and virtual-user count to preview the schedule.</p>}
+            </div>
+            <div className="traffic-box traffic-ram">
+              <div className="section-title">
+                <h3>RAM budget &amp; hardware ceiling:</h3>
+                <span className="traffic-cap">{ram ? metric(ram, ' MB') : '—'} ({metric(vusMax, ' max VUs')})</span>
+              </div>
+              <div className="traffic-options traffic-options-four ram-presets" role="group" aria-label="RAM presets">
+                {RAM_PRESETS.map(value => choose('ram_limit_mb', value, <>
+                  <span>{metric(value, ' MB')}</span>
+                  <small>{value > ramMax ? 'Above budget limit' : metric(virtualUserLimit(capacity, value), ' max VUs')}</small>
+                </>, value > ramMax))}
+              </div>
+              <div className="traffic-custom">
+                <label className="traffic-number">Custom limit: {number('ram_limit_mb', ramMin, Math.max(ramMin, ramMax), 1, event => commitRam(event.target.value))} <span>MB</span></label>
+                <small>Maximum {metric(ramMax, ' MB')}</small>
+              </div>
+            </div>
+            <div className="traffic-box">
+              <div className="section-title">
+                <h3>Virtual users (concurrency):</h3>
+                <div className="actions traffic-vu-values">
+                  <label className="traffic-number">
+                    <span className="sr-only">Virtual users (concurrency)</span>
+                    {number('virtual_users', 1, Math.max(1, vusMax))} <span aria-hidden="true">VUs</span>
+                  </label>
+                  <span className="traffic-cap">Cap: {metric(vusMax)}</span>
+                </div>
+              </div>
+              <input aria-label="Virtual users slider" type="range" min="1" max={Math.max(1, vusMax)}
+                disabled={vusMax < 1} value={trafficDraft.virtual_users || 1} onChange={event => update('virtual_users', event.target.value)} />
+            </div>
+            <div className="traffic-control traffic-duration">
+              <h3>Duration · {trafficDraft.duration_sec ? metric(Number(trafficDraft.duration_sec), ' s') : '—'}</h3>
+              <div className="traffic-options traffic-options-four" role="group" aria-label="Duration presets">
+                {DURATION_PRESETS.map(([value, label]) => choose('duration_sec', value, `${value} s (${label})`))}
+              </div>
+              <label className="traffic-number">Custom duration: {number('duration_sec', 5, 3600)} <span>sec (5–3,600)</span></label>
+            </div>
+          </section>
+
+          <section className="panel traffic-column">
+            <h2 className="divided">2. Safety circuit breakers &amp; guards</h2>
+            <div className="traffic-control">
+              <h3>Rolling server-error threshold (5xx) · {metric(Math.min(Number(trafficDraft.max_error_pct), capacity.max_error_pct_cap), '%')}</h3>
+              <p className="muted">Applies after at least 20 completed responses in the last 5 seconds. Hard cap {metric(capacity.max_error_pct_cap, '%')}.</p>
+              <div className="traffic-options" role="group" aria-label="Rolling server-error presets">
+                {ERROR_PRESETS.map(([value, label]) => choose('max_error_pct', value, `${value}% (${label})`, value > capacity.max_error_pct_cap))}
+              </div>
+            </div>
+            <div className="traffic-box traffic-stops">
+              <h3>Automatic stops are always on</h3>
+              <p className="muted">Pusher stops on a detected firewall block, 3 rate-limit responses in 3 seconds, 5 consecutive server errors, excessive timeouts, sustained latency, or Guard expiry.</p>
+            </div>
+            <div className="traffic-control">
+              <h3>P95 latency ceiling · {metric(Math.min(Number(trafficDraft.p95_ceiling_ms), capacity.max_p95_ceiling_ms), ' ms')}</h3>
+              <div className="traffic-options traffic-options-four" role="group" aria-label="P95 latency presets">
+                {LATENCY_PRESETS.map(value => choose('p95_ceiling_ms', value, metric(value, ' ms') + (value === 1500 ? ' (Default)' : ''), value > capacity.max_p95_ceiling_ms))}
+              </div>
+            </div>
+            <div className="traffic-box traffic-cache">
+              <div><h3>Dynamic cache-busting</h3><p className="muted">Adds a unique query value to measure uncached responses.</p></div>
+              <button type="button" role="switch" aria-label="Dynamic cache-busting" aria-checked={trafficDraft.cache_bust}
+                className={trafficDraft.cache_bust ? 'primary cache-on' : ''} onClick={() => update('cache_bust', !trafficDraft.cache_bust)}>
+                {trafficDraft.cache_bust ? 'Enabled' : 'Disabled'}
+              </button>
+            </div>
+            <div className="traffic-box traffic-resource">
+              <h3 className="divided">Resource consumption estimate:</h3>
+              <dl className="split-rows">
+                <div><dt>Est. Engine RAM:</dt><dd>{validSize ? `${metric(estimate, ' MB')} of ${metric(ram, ' MB')} budget` : '—'}</dd></div>
+                <div><dt>Engine worker limit</dt><dd>{metric(capacity.max_worker_vus)}</dd></div>
+                <div><dt>Streaming buffer model:</dt><dd>4 KB discard ({capacity.ram_per_vu_mb.toFixed(2)} MB / VU)</dd></div>
+                <div><dt>Host safety ceiling:</dt><dd className={sizeStatus === 'Within host limit' ? 'traffic-fit' : ''}>{sizeStatus}</dd></div>
+              </dl>
+            </div>
+            <details className="traffic-advanced">
+              <summary>Advanced traffic settings</summary>
+              <div className="traffic-box">
+                <label>Traffic mode<select value={trafficDraft.mode} onChange={event => update('mode', event.target.value)}>
+                  {Object.entries(TRAFFIC_MODES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select></label>
+                <label className="traffic-number">Rolling server-error threshold (%) {number('max_error_pct', 0.1, capacity.max_error_pct_cap, 0.1)}</label>
+                <label className="traffic-number">P95 latency ceiling (ms) {number('p95_ceiling_ms', 50, capacity.max_p95_ceiling_ms, 0.1)}</label>
+                <label className="traffic-number">Request timeout (seconds) {number('request_timeout_sec', timeoutMin, timeoutMax, 0.1)}</label>
+              </div>
+            </details>
+          </section>
+        </fieldset>
+        <section className="panel traffic-project">
+          <label><span>Project name before launch: {name && <span className="traffic-name-source">{autoName ? 'Auto-detected' : 'Custom'}</span>}</span>
+            <input className="mono" value={name} onChange={event => setProject(event.target.value)} maxLength={80} placeholder="Name your project" />
+          </label>
+        </section>
+        {!verified && <p className="traffic-launch-status">Verify the target before launching.</p>}
+        {isRunning && <p className="traffic-launch-status">Wait for the active run to finish before saving a profile.</p>}
+        <Feedback error={action.error} message={action.message} />
+        <div className="traffic-save">
+          <button type="submit" disabled={disabled}>Save profile &amp; return to dashboard</button>
+          <button type="submit" className="primary" value="launch" disabled={disabled || !verified}>Save &amp; launch load test</button>
+        </div>
+      </form>
+    </div>
+  );
+}

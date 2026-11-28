@@ -1,0 +1,3 @@
+# SUP-02 — Hosted database and Auth require verification
+
+Must Fix. [Master](MASTER.md). Once access is available, inspect target identity, migration ledger and current schema before starting the app. Validate the provided connection without modifying schema. Use the existing application migrator, which serializes deployment with a PostgreSQL advisory lock and tracks applied versioned migrations. Verify all expected versions, backend readiness, RLS and browser-role privilege limits. Confirm JWKS and authenticate using a dedicated test account before exercising tenant-scoped persistence. Record observed results. No hosted schema, project settings, or accounts can be changed until the correct project and provisioned permissions are reachable.

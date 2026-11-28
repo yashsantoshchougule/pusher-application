@@ -1,0 +1,78 @@
+.journey-page, .journey-form {
+  display: grid;
+  gap: 24px;
+  min-width: 0;
+}
+
+.journey-page .view-heading {
+  border-bottom: 1px solid var(--subtle);
+  padding-bottom: 8px;
+}
+.journey-page .console-heading-copy p { font-size: .82rem; }
+.journey-page .view-heading .button { font-weight: 700; text-transform: uppercase; }
+
+.app-shell .journey-page .journey-builder {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  font-size: .82rem;
+}
+.journey-toolbar {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--subtle);
+}
+.journey-toolbar > .actions { gap: 8px; }
+.app-shell .journey-toolbar .check { gap: 8px; font-weight: 700; text-transform: uppercase; }
+.journey-toolbar .check input { margin: 0; }
+.journey-mode {
+  padding: 3px 8px;
+  border: 1px solid var(--subtle);
+  font-size: .67rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.journey-mode.success {
+  background: color-mix(in srgb, var(--success) 10%, var(--surface));
+  color: var(--success);
+}
+.app-shell .journey-page .journey-toolbar button:not(.quiet) {
+  min-height: 26px;
+  padding: 3px 10px;
+  font-weight: 750;
+  text-transform: uppercase;
+}
+.journey-toolbar .journey-dry:disabled { opacity: .72; }
+.journey-help { color: var(--muted); }
+.journey-help summary { width: fit-content; cursor: pointer; }
+.journey-help p { margin-top: 6px; }
+.app-shell .journey-page .journey-step { padding: 12px; }
+.journey-step legend { padding-inline: 5px; font-weight: 700; }
+
+.app-shell .journey-page .add-step:not(.quiet) {
+  min-height: 40px;
+  border-width: 2px;
+  border-style: dashed;
+  border-radius: 0;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.journey-page .add-step.empty { margin-top: 20px; }
+.journey-empty-message { font-size: .82rem; font-weight: 700; }
+.journey-save {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--subtle);
+}
+.app-shell .journey-page .journey-save button:not(.quiet) { min-height: 42px; font-weight: 750; text-transform: uppercase; }
+.app-shell[data-theme="light"] .journey-launch { background: #007a5a; }
+.app-shell[data-theme="light"] .journey-launch:hover:not(:disabled) { background: var(--success); }
+.app-shell[data-theme="light"] .journey-launch:disabled { background: #80c3ae; opacity: 1; }
+
+@media (max-width: 760px) {
+  .journey-page, .journey-form { gap: 16px; }
+}
+@media (max-width: 540px) {
+  .journey-save { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+}

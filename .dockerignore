@@ -1,0 +1,14 @@
+.git
+.github
+.agents
+.venv
+.pytest_cache
+supporting files
+frontend/node_modules
+frontend/dist
+frontend/.npm-audit-cache
+**/__pycache__
+**/.env*
+**/*.db*
+**/*.sqlite*
+**/*.log

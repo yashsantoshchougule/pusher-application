@@ -1,0 +1,50 @@
+services:
+  backend:
+    build:
+      context: .
+      target: backend
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8000"
+      PUSHER_MODE: production
+      PUSHER_OFFLINE_DEV: "false"
+      ALLOWED_ORIGINS: '["https://${PUSHER_DOMAIN:?Set the console hostname}"]'
+      FORWARDED_ALLOW_IPS: 172.30.195.2
+    restart: unless-stopped
+    networks: [application]
+
+  console:
+    build:
+      context: .
+      target: console
+      args:
+        VITE_SUPABASE_URL: ${SUPABASE_URL:?Set the public Supabase origin}
+        VITE_SUPABASE_ANON_KEY: ${SUPABASE_PUBLISHABLE_KEY:?Set the Supabase publishable key}
+    environment:
+      PUSHER_DOMAIN: ${PUSHER_DOMAIN:?Set the console hostname}
+      SUPABASE_URL: ${SUPABASE_URL:?Set the public Supabase origin}
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "80:8080"
+      - "443:8443"
+      - "443:8443/udp"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+    networks:
+      application:
+        ipv4_address: 172.30.195.2
+
+networks:
+  application:
+    ipam:
+      config:
+        - subnet: 172.30.195.0/28
+
+volumes:
+  caddy_data:
+  caddy_config:

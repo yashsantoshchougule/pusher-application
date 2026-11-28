@@ -1,0 +1,50 @@
+# Node & Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+.vite/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+venv/
+.venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+/supporting files/testing/.audit-*/
+/frontend/.npm-audit-cache/
+
+# Databases & SQLite
+backend/*.db
+backend/*.db-journal
+backend/*.db-wal
+*.db
+*.db-journal
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Secrets, Environment & Generated Guards
+.env
+.env.local
+.env.*.local
+*.secret
+pusher_guard*.py
+
+# Logs & Memory Dumps
+*.log
+debug.txt
+npm-debug.log*
+*.hprof
+*.heapsnapshot
+
+# OS Junk
+.DS_Store
+Thumbs.db
+desktop.ini
+/frontend/.pusher-app-profile/

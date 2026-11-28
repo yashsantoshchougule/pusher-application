@@ -1,0 +1,50 @@
+{
+	admin off
+	http_port 8080
+	https_port 8443
+	auto_https disable_redirects
+}
+
+http://{$PUSHER_DOMAIN}:8080 {
+	redir https://{$PUSHER_DOMAIN}{uri} permanent
+}
+
+{$PUSHER_DOMAIN} {
+	root * /srv
+	encode zstd gzip
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Strict-Transport-Security "max-age=31536000"
+	}
+
+	@backend path /api /api/* /healthz /readyz
+	handle @backend {
+		reverse_proxy backend:8000 {
+			header_down Cache-Control "no-store"
+		}
+	}
+
+	handle /assets/* {
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+	@app_metadata path /pusher.webmanifest /pusher-192.png /pusher-512.png
+	handle @app_metadata {
+		file_server
+	}
+
+	@application path / /auth/forgot /auth/recovery /terms
+	handle @application {
+		header Cache-Control "no-store"
+		header Content-Security-Policy "default-src 'self'; connect-src 'self' wss://{$PUSHER_DOMAIN} {$SUPABASE_URL}; img-src 'self' data: https:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		rewrite * /index.html
+		file_server
+	}
+
+	handle {
+		respond "Page unavailable" 404
+	}
+}

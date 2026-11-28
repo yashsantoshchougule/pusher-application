@@ -1,0 +1,2 @@
+# PUS-05 — Resolved
+Target status, generation, and revocation now return the current operator’s issued-Guard burn count. The query joins durable tombstones to issuance records and applies the owner filter in the database. Sandbox revocation status remains separate because sandbox IDs have no downloadable issuance record. The two-owner regression test proved that Alice’s count rises when her Guards are revoked and Bob’s stays at zero. The production repository test double was updated to assert the owner key passed by the API. The complete Python suite then passed, 51 tests.
