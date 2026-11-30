@@ -22,6 +22,12 @@ The desktop build is for 64-bit Windows. The setup program installs for the curr
 
 5. Upload the signed setup program over HTTPS. Check it is reachable at the exact signed address. Publish `latest.json` last at the stable feed URL. Give new users the setup program. Installed copies download the same setup program when a user chooses **Update now**. For a new version, repeat with a higher version and leave the feed URL and key unchanged. The app checks on startup and periodically while its local service is running.
 
+## Allow Windows browser sign-in
+
+Verify that the build’s Supabase Auth project accepts `http://127.0.0.1:3000/api/desktop/oauth/callback/*`. The configured RampPilot project returned to this address in cancelled Google and GitHub sign-in checks. If a different project rejects it, add the address under **Auth → URL Configuration → Redirect URLs**. The asterisk matches one attempt identifier. Check each supported loopback port. Keep the existing redirects for email links, password recovery and the hosted app. Google and GitHub still use the Supabase callback configured with each provider.
+
+On Windows, check Google and GitHub sign-in with test accounts. Leave two regular Chrome profiles open and alternate which one was used last. Check that the provider tab opens in that profile, presents its account chooser where available, and signs in to the original RampPilot window. Check cancellation and retry, and repeat from the installed shortcut before publishing. [Supabase redirect URL configuration](https://supabase.com/docs/guides/auth/redirect-urls)
+
 ## Verify before publishing
 
 - On a clean Windows profile or VM, use the signed setup program and exercise sign-in, an authorized small test, and the saved report. Check that the shortcut opens the application with the normal loopback origin.

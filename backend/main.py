@@ -21,6 +21,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from backend.api.auth_deps import require_operator
 from backend.api.admin_router import can_manage_dlq, router as admin_router
 from backend.api.auth_router import router as auth_router
+from backend.api.desktop_oauth_router import DesktopOAuth, GoogleSignInWindows, router as desktop_oauth_router
 from backend.api.desktop_update_router import router as desktop_update_router
 from backend.api.journey_router import router as journey_router
 from backend.api.load_router import router as load_router
@@ -198,6 +199,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+if (os.name == "nt" and settings.is_local_app and settings.host == "127.0.0.1"
+        and os.environ.get("PUSHER_DESKTOP_OAUTH") == "1" and settings.supabase_url):
+    app.state.desktop_oauth = DesktopOAuth(
+        f"http://127.0.0.1:{settings.port}", settings.supabase_url.strip(), google_launch=GoogleSignInWindows,
+    )
+
 app.add_middleware(RequestBodyLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -233,14 +240,14 @@ async def security_and_logging_middleware(request: Request, call_next):
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Cache-Control", "no-store")
     if _bundled_ui_enabled() and request.url.path in _UI_DOCUMENT_ROUTES:
         response.headers["Content-Security-Policy"] = _ui_document_csp()
     elif _bundled_ui_enabled() and request.url.path.startswith(("/assets/", "/auth-art/", "/pusher.")):
         response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'"
     else:
-        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 
     actor = getattr(request.state, "actor", None)
     logger.info(
@@ -316,6 +323,7 @@ app.include_router(load_router)
 app.include_router(journey_router)
 app.include_router(report_router)
 app.include_router(admin_router)
+app.include_router(desktop_oauth_router)
 app.include_router(desktop_update_router)
 
 

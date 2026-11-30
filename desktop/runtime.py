@@ -23,6 +23,7 @@ from urllib.request import urlopen
 import httpx
 
 from backend.core.desktop_updates import DesktopUpdater, ReleaseConfig, Update, version_order, write_current
+from desktop.app_window import focus_existing_window, open_app_window
 
 RELEASE = Path(__file__).resolve().parents[1]
 UPDATE_EXIT = 75
@@ -94,6 +95,7 @@ async def serve(install: Path, data: Path, handoff: Path, update_error: bool) ->
         "PUSHER_OFFLINE_DEV": "false",
         "PUSHER_REQUIRE_POSTGRES": "false",
         "PUSHER_SERVE_UI": "true",
+        "PUSHER_DESKTOP_OAUTH": "1",
         "PUSHER_UI_DIST_DIR": str(RELEASE / "frontend" / "dist"),
         "PUSHER_APP_DATA_DIR": str(data),
         "PUSHER_DB_PATH": str(database_path(data)),
@@ -176,19 +178,6 @@ def process_ready(child: subprocess.Popen, address: str, version: str) -> bool:
     return False
 
 
-def open_browser(data: Path, address: str) -> None:
-    for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"), os.environ.get("LOCALAPPDATA")):
-        if not root:
-            continue
-        for relative in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe"):
-            browser = Path(root) / relative
-            if browser.is_file():
-                subprocess.Popen([str(browser), f"--app={address}", f"--user-data-dir={data / 'browser-profile'}",
-                                  "--no-first-run"], cwd=data)
-                return
-    os.startfile(address)
-
-
 def backup_database(source: Path, destination: Path) -> None:
     with closing(sqlite3.connect(source)) as old, closing(sqlite3.connect(destination)) as new:
         old.backup(new)
@@ -199,6 +188,8 @@ def supervise(install: Path, data: Path, *, show_window: bool) -> int:
     import msvcrt
 
     address = origin()
+    if show_window and focus_existing_window(address):
+        return 0
     data.mkdir(parents=True, exist_ok=True)
     with (data / "desktop.lock").open("a+b") as lock:
         lock.seek(0)
@@ -206,7 +197,7 @@ def supervise(install: Path, data: Path, *, show_window: bool) -> int:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
             if show_window and running_version(address):
-                open_browser(data, address)
+                open_app_window(data, address)
             return 0
         kernel32 = WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
@@ -244,7 +235,12 @@ def manage_versions(install: Path, data: Path, address: str, *, show_window: boo
             stop_process(process)
             return 1
         if show_window:
-            open_browser(data, address)
+            try:
+                open_app_window(data, address)
+            except OSError:
+                logging.exception("RampPilot window could not open.")
+                stop_process(process)
+                return 1
         while process.wait() == UPDATE_EXIT:
             candidate: subprocess.Popen | None = None
             setup_path: Path | None = None

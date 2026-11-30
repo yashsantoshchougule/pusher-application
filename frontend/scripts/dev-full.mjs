@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,7 +41,7 @@ const localDbPath = process.env.PUSHER_DB_PATH?.trim() || join(appDataDir, 'loca
 
 if (writeLog) {
   mkdirSync(dirname(logPath), { recursive: true });
-  writeFileSync(logPath, `[${new Date().toISOString()}] Launcher invoked (${runtimeMode})\n`, 'utf8');
+  appendFileSync(logPath, `[${new Date().toISOString()}] Launcher invoked (${runtimeMode})\n`, 'utf8');
 }
 function logLine(msg) {
   console.log(msg);
@@ -74,11 +74,21 @@ if (!existsSync(python) || (!localMode && !existsSync(vite))) {
   throw new Error('Install local dependencies with uv sync --locked and npm ci --prefix frontend.');
 }
 
-const browser = appWindow && [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
+const singleWindow = localMode && appWindow && process.platform === 'win32';
+if (singleWindow) {
+  const focused = spawnSync(python, ['-m', 'desktop.app_window', '--focus-only', '--origin', webOrigin],
+    { cwd: root, windowsHide: true });
+  if (focused.status === 0) process.exit(0);
+  if (focused.error || focused.status !== 1) {
+    throw focused.error || new Error(focused.stderr.toString().trim() || 'RampPilot could not check for an open window.');
+  }
+}
+
+const browser = appWindow && !singleWindow && [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
   .filter(Boolean)
   .flatMap(folder => [join(folder, 'Google', 'Chrome', 'Application', 'chrome.exe'), join(folder, 'Microsoft', 'Edge', 'Application', 'msedge.exe')])
   .find(existsSync);
-if (appWindow && !browser) throw new Error('The app window requires Chrome or Edge for Windows.');
+if (appWindow && !singleWindow && !browser) throw new Error('The app window requires Chrome or Edge for Windows.');
 
 function newestMtimeMs(targetPath) {
   if (!existsSync(targetPath)) return 0;
@@ -129,6 +139,7 @@ function ensureLocalBundle() {
 }
 
 const children = [];
+let windowLauncher;
 let stopping = false;
 let localRestartTimer;
 let localRestarts = 0;
@@ -138,6 +149,7 @@ function stop(code = 0) {
   stopping = true;
   clearTimeout(localRestartTimer);
   process.exitCode = code;
+  windowLauncher?.kill();
   for (const child of children) {
     if (child.exitCode === null && child.signalCode === null) {
       if (process.platform === 'win32' && child.pid) {
@@ -166,6 +178,26 @@ async function inspectRunningInstance() {
 }
 
 function openAppWindow(shouldManageLifecycle) {
+  if (singleWindow) {
+    const manageWindow = shouldManageLifecycle && waitWindow;
+    const args = ['-m', 'desktop.app_window', '--data', appDataDir, '--origin', webOrigin];
+    if (manageWindow) args.push('--wait');
+    const launcher = spawn(python, args, { cwd: root, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    if (shouldManageLifecycle) windowLauncher = launcher;
+    launcher.stderr.on('data', chunk => logLine(chunk.toString().trim()));
+    launcher.on('error', error => {
+      logLine(`Window error: ${error.message}`);
+      if (shouldManageLifecycle) stop(1);
+      else process.exitCode = 1;
+    });
+    launcher.on('exit', code => {
+      if (windowLauncher === launcher) windowLauncher = undefined;
+      if (manageWindow || (shouldManageLifecycle && code !== 0)) stop(code ?? 1);
+      else if (code !== 0) process.exitCode = code ?? 1;
+    });
+    return launcher;
+  }
+
   const startedAt = Date.now();
   mkdirSync(profileDir, { recursive: true });
   const manageWindow = shouldManageLifecycle && waitWindow;
@@ -190,10 +222,11 @@ function openAppWindow(shouldManageLifecycle) {
 
 const running = await inspectRunningInstance();
 if (running.matches) {
-  if (browser) openAppWindow(false);
+  const launcher = appWindow ? openAppWindow(false) : null;
   logLine(`Reused running RampPilot (${runtimeMode}) instance at ${webOrigin}.`);
-  await pause(150);
-  process.exit(0);
+  if (singleWindow) await new Promise(resolve => launcher.once('close', resolve));
+  else await pause(150);
+  process.exit(process.exitCode ?? 0);
 }
 if (localMode && running.active) {
   throw new Error(`Port ${webPort} is occupied by another service or mode; stop it or set PUSHER_LOCAL_PORT before running --local.`);
@@ -242,6 +275,7 @@ if (localMode) {
     PUSHER_OFFLINE_DEV: 'false',
     PUSHER_REQUIRE_POSTGRES: 'false',
     PUSHER_SERVE_UI: 'true',
+    PUSHER_DESKTOP_OAUTH: appWindow ? '1' : '0',
     PUSHER_APP_DATA_DIR: appDataDir,
     PUSHER_DB_PATH: localDbPath,
     DATABASE_URL: '',
@@ -266,12 +300,12 @@ if (localMode) {
   logLine(`Pusher developer console starts at ${webOrigin}${offline ? ' (offline sandbox)' : ''}.`);
 }
 
-if (browser) {
+if (appWindow) {
   const deadline = Date.now() + 20_000;
   while (!stopping && Date.now() < deadline) {
     const state = await inspectRunningInstance();
     if (state.matches && !stopping) {
-      logLine(`Opening standalone browser app window: ${browser}`);
+      logLine('Opening the RampPilot window.');
       openAppWindow(true);
       break;
     }

@@ -102,8 +102,9 @@ async def admin_only_check(user: AuthenticatedUser = Depends(get_admin_user)) ->
 
 
 @router.get("/oauth/config")
-async def get_oauth_config() -> dict[str, Any]:
+async def get_oauth_config(request: Request) -> dict[str, Any]:
     """Return client-safe OAuth identifiers and minimal scopes (zero client secrets exposed)."""
+    desktop = getattr(request.app.state, "desktop_oauth", None)
     return {
         "google_client_id": settings.google_client_id,
         "github_client_id": settings.github_client_id,
@@ -111,4 +112,5 @@ async def get_oauth_config() -> dict[str, Any]:
         "has_github_secret": bool(settings.github_client_secret),
         "scopes": OAUTH_MINIMAL_SCOPES,
         "terms_version": TERMS_VERSION,
+        "desktop_browser": desktop is not None and request.headers.get("host") == desktop.address.removeprefix("http://"),
     }

@@ -8,6 +8,24 @@ const url = env.VITE_SUPABASE_URL?.trim();
 const key = env.VITE_SUPABASE_ANON_KEY?.trim();
 export const supabase = url && key ? buildClient() : null;
 
+export function createDesktopOAuthAuth(attemptId, signal) {
+  return createClient(url, key, {
+    global: {
+      fetch: (input, options = {}) => fetch(input, {
+        ...options,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15000), options.signal].filter(Boolean)),
+      }),
+    },
+    auth: {
+      flowType: 'pkce',
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      storageKey: `ramppilot-desktop-oauth-${attemptId}`,
+    },
+  }).auth;
+}
+
 function buildClient() {
   try {
     return createClient(url, key, {

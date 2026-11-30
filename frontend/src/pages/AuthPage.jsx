@@ -1,8 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, Github } from 'lucide-react';
 import AuthFrame from '../components/AuthFrame.jsx';
 import { oauthOptions, savePendingOAuthTerms, signupOptions } from '../lib/authSignup.js';
-import { supabase } from '../lib/supabaseClient.js';
+import { signInWithDesktopBrowser } from '../lib/desktopOAuth.js';
+import { createDesktopOAuthAuth, supabase } from '../lib/supabaseClient.js';
+
+async function loadOAuthConfig(signal) {
+  const response = await fetch('/api/auth/oauth/config', { cache: 'no-store', signal });
+  if (!response.ok) throw new Error('RampPilot could not check sign-in settings. Try again.');
+  return response.json();
+}
 
 function GoogleMark() {
   return <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
@@ -20,17 +27,21 @@ export default function AuthPage({ state }) {
   const [oauthConfig, setOauthConfig] = useState(null);
   const [feedback, setFeedback] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [desktopStage, setDesktopStage] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const desktopAttempt = useRef(null);
   const factorId = state.factorId;
 
   useEffect(() => {
     if (!supabase) return undefined;
     const request = new AbortController();
-    fetch('/api/auth/oauth/config', { cache: 'no-store', signal: request.signal })
-      .then(res => (res.ok ? res.json() : null))
+    loadOAuthConfig(request.signal)
       .then(cfg => { if (!request.signal.aborted && cfg) setOauthConfig(cfg); })
       .catch(() => {});
-    return () => request.abort();
+    return () => {
+      request.abort();
+      desktopAttempt.current?.abort();
+    };
   }, []);
 
   async function perform(action) {
@@ -61,15 +72,37 @@ export default function AuthPage({ state }) {
   }
 
   function oauth(provider) {
+    if (busy || desktopAttempt.current) return;
     if (signup && !consent) {
       setFeedback({ error: 'Accept the terms before continuing with an OAuth provider.' });
       return;
     }
     void perform(async () => {
-      if (consent) savePendingOAuthTerms(oauthConfig?.terms_version || '1');
+      const config = oauthConfig ?? await loadOAuthConfig(AbortSignal.timeout(5000));
+      const termsVersion = consent ? config.terms_version || '1' : null;
+      if (config.desktop_browser) {
+        const attempt = new AbortController();
+        desktopAttempt.current = attempt;
+        if (provider !== 'google') setDesktopStage('waiting');
+        try {
+          await signInWithDesktopBrowser({
+            createAuth: createDesktopOAuthAuth, sessionAuth: supabase.auth, origin: location.origin,
+            provider, scopes: config.scopes, termsVersion, signal: attempt.signal,
+            onCommit: () => { if (provider !== 'google') setDesktopStage('finishing'); },
+          });
+          if (provider !== 'google' && !attempt.signal.aborted) window.focus();
+        } catch (error) {
+          if (!attempt.signal.aborted) throw error;
+        } finally {
+          desktopAttempt.current = null;
+          setDesktopStage('');
+        }
+        return;
+      }
+      if (termsVersion) savePendingOAuthTerms(termsVersion);
       const { error } = await supabase.auth.signInWithOAuth({
         provider,
-        options: oauthOptions(provider, location.origin, oauthConfig?.scopes),
+        options: oauthOptions(provider, location.origin, config.scopes),
       });
       if (error) throw error;
     });
@@ -99,6 +132,14 @@ export default function AuthPage({ state }) {
         </div>
       )}
       {feedback && <p className={feedback.error ? 'notice error' : 'notice'} role={feedback.error ? 'alert' : 'status'}>{feedback.error || feedback.message}</p>}
+      {desktopStage && <div className="stack">
+        <p className="notice" role="status">{desktopStage === 'waiting' ? 'Finish signing in in your browser, then return to RampPilot.' : 'Finishing sign-in…'}</p>
+        {desktopStage === 'waiting' && <div className="actions"><button type="button" onClick={() => {
+          desktopAttempt.current?.abort();
+          setDesktopStage('');
+          setFeedback({ message: 'Browser sign-in cancelled. You can try again.' });
+        }}>Cancel browser sign-in</button></div>}
+      </div>}
       {supabase ? (
         <>
           <form className={factorId ? 'stack' : 'auth-form'} onSubmit={submit}>

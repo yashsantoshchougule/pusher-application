@@ -88,7 +88,8 @@ def stage_payload(stage: Path, config: ReleaseConfig, work: Path) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
     (stage / "desktop").mkdir()
-    shutil.copy2(ROOT / "desktop" / "runtime.py", stage / "desktop" / "runtime.py")
+    for name in ("runtime.py", "app_window.py"):
+        shutil.copy2(ROOT / "desktop" / name, stage / "desktop" / name)
     (stage / "release.json").write_text(json.dumps(asdict(config)), encoding="utf-8")
 
     build_env = {**os.environ, "VITE_SUPABASE_URL": config.supabase_url,

@@ -6,11 +6,137 @@ import { assertLocalApiPath, operatorRequest } from '../../../frontend/src/lib/o
 import { enrollCleanTotp, summarizeMfaFactors } from '../../../frontend/src/lib/mfaFactors.js';
 import { editableStep, retainRuntimeInputs, submittedStep } from '../../../frontend/src/lib/journeyInputs.js';
 import { oauthOptions, persistPendingOAuthConsent, signupOptions } from '../../../frontend/src/lib/authSignup.js';
+import { signInWithDesktopBrowser } from '../../../frontend/src/lib/desktopOAuth.js';
 import { authArtworkFrame, authArtworkPath } from '../../../frontend/src/lib/authArtwork.js';
 import { resetRecoveryPassword } from '../../../frontend/src/lib/authRecovery.js';
 import { retainOperator } from '../../../frontend/src/lib/operatorSession.js';
 import { dashboardRunOutcome } from '../../../frontend/src/lib/consoleState.js';
 import { existsSync } from 'node:fs';
+
+test('desktop browser sign-in scopes both providers and imports the selected session after consent', async t => {
+  const origin = 'http://127.0.0.1:3000';
+  for (const provider of ['google', 'github']) {
+    await t.test(provider, async subtest => {
+      const calls = [];
+      let options;
+      let attemptKey;
+      subtest.mock.method(globalThis, 'fetch', async (path, request) => {
+        const body = JSON.parse(request.body);
+        if (path.endsWith('/complete')) {
+          assert.equal(provider, 'google');
+          assert.equal(request.keepalive, true);
+          assert.deepEqual(body, { key: attemptKey });
+          calls.push('foreground');
+          return new Response(null, { status: 204 });
+        }
+        if (path.endsWith('/status')) {
+          assert.deepEqual(body, { key: attemptKey });
+          return Response.json({ status: 'ready', code: 'provider-code' });
+        }
+        assert.equal(path, '/api/desktop/oauth');
+        assert.equal(request.method, 'POST');
+        assert.notEqual(body.nonce, body.key);
+        assert.equal(options.redirectTo, `${origin}/api/desktop/oauth/callback/${body.nonce}`);
+        assert.equal(body.url, 'https://project.example.test/auth/v1/authorize');
+        attemptKey = body.key;
+        calls.push('browser');
+        return new Response(null, { status: 204 });
+      });
+      const auth = {
+        async signInWithOAuth(input) {
+          assert.equal(input.provider, provider);
+          options = input.options;
+          return { data: { url: 'https://project.example.test/auth/v1/authorize', flowId: 'verifier-id' } };
+        },
+        async exchangeCodeForSession(code, match) {
+          assert.equal(code, 'provider-code');
+          assert.equal(match.flowId, 'verifier-id');
+          calls.push('exchange');
+          return { data: { session: { user: {}, access_token: 'access', refresh_token: 'refresh' } } };
+        },
+        async updateUser(payload) {
+          assert.equal(payload.data.terms_version, '1');
+          calls.push('consent');
+          return {};
+        },
+        async dispose() { calls.push('dispose'); },
+      };
+      const sessionAuth = {
+        async getSession() { return { data: { session: null } }; },
+        async setSession(tokens) {
+          assert.deepEqual(tokens, { access_token: 'access', refresh_token: 'refresh' });
+          calls.push('session');
+          return { data: { session: tokens } };
+        },
+      };
+      await signInWithDesktopBrowser({
+        createAuth: () => auth, sessionAuth, origin, provider, termsVersion: '1',
+        signal: new AbortController().signal, onCommit: () => calls.push('commit'),
+      });
+      assert.deepEqual(options.queryParams, { prompt: 'select_account' });
+      assert.equal(options.skipBrowserRedirect, true);
+      assert.equal(options.scopes, oauthOptions(provider, origin).scopes);
+      assert.deepEqual(calls, [
+        'browser', 'exchange', 'consent', 'commit', 'session',
+        ...(provider === 'google' ? ['foreground'] : []), 'dispose',
+      ]);
+    });
+  }
+});
+
+test('desktop browser sign-in cancels a late launch and ignores a cancelled exchange', async t => {
+  for (const cancelStage of ['launch', 'exchange']) {
+    await t.test(cancelStage, async subtest => {
+      const attempt = new AbortController();
+      const methods = [];
+      let disposed = false;
+      subtest.mock.method(globalThis, 'fetch', async (path, request) => {
+        methods.push([path, request.method]);
+        if (path.endsWith('/status')) return Response.json({ status: 'ready', code: 'provider-code' });
+        if (cancelStage === 'launch' && request.method === 'POST') attempt.abort();
+        return new Response(null, { status: 204 });
+      });
+      const auth = {
+        async signInWithOAuth() { return { data: { url: 'https://project.example.test/auth/v1/authorize' } }; },
+        async exchangeCodeForSession() {
+          attempt.abort();
+          return { data: { session: { access_token: 'access', refresh_token: 'refresh' } } };
+        },
+        async dispose() { disposed = true; },
+      };
+      await assert.rejects(signInWithDesktopBrowser({
+        createAuth: () => auth, sessionAuth: {}, origin: 'http://127.0.0.1:3000', provider: 'google',
+        signal: attempt.signal, onCommit: () => assert.fail('Commit after cancellation'),
+      }), { name: 'AbortError' });
+      assert.deepEqual(methods, [
+        ['/api/desktop/oauth', 'POST'],
+        ...(cancelStage === 'launch' ? [] : [['/api/desktop/oauth/status', 'POST']]),
+        ['/api/desktop/oauth', 'DELETE'],
+      ]);
+      assert.equal(disposed, true);
+    });
+  }
+});
+
+test('closing the Google window ends the attempt without installing a session', async t => {
+  const methods = [];
+  t.mock.method(globalThis, 'fetch', async (path, request) => {
+    methods.push([path, request.method]);
+    return path.endsWith('/status') ? Response.json({ status: 'closed' }) : new Response(null, { status: 204 });
+  });
+  await assert.rejects(signInWithDesktopBrowser({
+    createAuth: () => ({
+      async signInWithOAuth() { return { data: { url: 'https://project.example.test/auth/v1/authorize' } }; },
+      async exchangeCodeForSession() { assert.fail('No code should be exchanged'); },
+      async dispose() {},
+    }),
+    sessionAuth: {}, origin: 'http://127.0.0.1:3000', provider: 'google',
+    signal: new AbortController().signal, onCommit: () => assert.fail('No session should be installed'),
+  }), /window closed/);
+  assert.deepEqual(methods, [
+    ['/api/desktop/oauth', 'POST'], ['/api/desktop/oauth/status', 'POST'], ['/api/desktop/oauth', 'DELETE'],
+  ]);
+});
 
 test('dashboard report selection ignores an older saved run while the current result is pending', () => {
   const old = { run_id: 'previous', verdict: 'TRIPPED' };
