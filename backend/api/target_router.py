@@ -266,7 +266,7 @@ async def get_target_status():
         "is_sandbox": bool(store.is_sandbox),
         "sandbox_url": (
             f"http://127.0.0.1:{settings.port}/api/sandbox/target"
-            if settings.pusher_mode == "local_dev" and not settings.is_production
+            if not settings.is_production
             else None
         ),
         "guard_id": store.guard_id,

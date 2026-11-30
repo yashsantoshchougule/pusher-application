@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from backend.core.crash_diagnosis import classify_error_code, is_connection_drop_code
-from backend.core.system_limits import MAX_ERROR_PCT_CAP, MAX_P95_CEILING_MS
+from backend.core.system_limits import MAX_ERROR_PCT_CAP, MAX_P95_CEILING_MS, P95_SUSTAINED_BREACH_SEC
 
 CONSECUTIVE_5XX_LIMIT = 5
 CONSECUTIVE_429_LIMIT = 3
@@ -54,6 +54,8 @@ class BreakerState:
     consecutive_5xx: int = 0
     rate_429_timestamps: deque[float] = field(default_factory=deque)
     conn_drop_timestamps: deque[float] = field(default_factory=deque)
+    p95_breach_since: float | None = None
+    p95_over_ceiling_ever: bool = False
 
 
 def evaluate_circuit_breakers(
@@ -68,6 +70,7 @@ def evaluate_circuit_breakers(
     rolling_p95_ms: float,
     max_error_pct: float,
     p95_ceiling_ms: float,
+    warn_on_p95: bool = False,
 ) -> tuple[str | None, str | None]:
     """Evaluate fast per-sample and rolling-window circuit breakers.
 
@@ -132,6 +135,19 @@ def evaluate_circuit_breakers(
 
         effective_p95_ceil = min(float(p95_ceiling_ms), float(MAX_P95_CEILING_MS))
         if rolling_p95_ms > effective_p95_ceil:
-            return "TRIPPED", f"TRIPPED (Latency p95 {rolling_p95_ms:.0f}ms > {effective_p95_ceil:.0f}ms)"
+            state.p95_over_ceiling_ever = True
+            if state.p95_breach_since is None:
+                state.p95_breach_since = now
+            elif not warn_on_p95:
+                breach_sec = max(0.0, now - state.p95_breach_since)
+                if breach_sec >= P95_SUSTAINED_BREACH_SEC:
+                    return "TRIPPED", (
+                        f"TRIPPED (Latency p95 {rolling_p95_ms:.0f}ms > "
+                        f"{effective_p95_ceil:.0f}ms for {breach_sec:.1f}s)"
+                    )
+        else:
+            state.p95_breach_since = None
+    else:
+        state.p95_breach_since = None
 
     return None, None

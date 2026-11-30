@@ -15,7 +15,7 @@ from backend.core import config as cfg_mod
 from backend.core import database as db_mod
 from backend.core import db_pool
 from backend.core.db_async import run_db_read, run_db_write
-from backend.core.db_shared import GuardActiveConflictError, GuardIdentifierConflictError, GuardQuotaExceededError
+from backend.core.db_shared import GuardActiveConflictError, GuardIdentifierConflictError, GuardQuotaExceededError, LoadTestQuotaExceededError
 from backend.core.migrations import apply_pg_migrations, list_migration_pairs, rollback_pg_migration
 from backend.core.request_owner import request_owner
 
@@ -103,6 +103,58 @@ def isolated_local_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(cfg_mod.settings, "database_path", db_file)
     db_mod.init_local_sqlite_tables()
     return db_file
+
+
+def test_contact_email_migration_up_down_and_upgrade_existing_profile(isolated_local_db) -> None:
+    migration = next(pair for pair in list_migration_pairs() if pair.version == "005_profile_contact_email")
+    db_mod.db_save_profile("existing-owner", {"email": "existing@example.com", "full_name": "Existing profile"})
+    conn = db_mod.get_sqlite_connection()
+    try:
+        conn.execute(migration.down_path.read_text(encoding="utf-8"))
+        conn.execute(migration.up_path.read_text(encoding="utf-8"))
+        assert conn.execute("SELECT contact_email FROM user_profiles").fetchone()[0] == ""
+        conn.execute(migration.down_path.read_text(encoding="utf-8"))
+        conn.commit()
+    finally:
+        conn.close()
+    db_mod.init_local_sqlite_tables()
+    profile = db_mod.db_get_profile("existing-owner")
+    assert profile["contact_email"] == "" and profile["full_name"] == "Existing profile"
+
+    default_cfg = db_mod.db_get_traffic_config("existing-owner")
+    assert default_cfg["p95_warn_only"] == 1
+    cfg = db_mod.db_save_traffic_config({"ram_limit_mb": 500, "virtual_users": 200, "browser_simulation": True, "p95_warn_only": False}, "existing-owner")
+    assert cfg["browser_simulation"] == 1 and cfg["p95_warn_only"] == 0
+    db_mod.db_save_run(
+        {
+            "run_id": "browser-sim-run-1",
+            "target_url": "https://example.invalid/app",
+            "mode": "steady_crowd",
+            "target_vus": 200,
+            "peak_vus": 200,
+            "duration_sec": 30,
+            "elapsed_sec": 30,
+            "peak_rps": 100,
+            "avg_rps": 90,
+            "p95_ms": 42.0,
+            "error_pct": 0.0,
+            "total_requests": 2700,
+            "status_2xx": 2700,
+            "status_429": 0,
+            "status_5xx": 0,
+            "bytes_discarded_mb": 12.5,
+            "ram_mb": 120.0,
+            "verdict": "PASSED",
+            "status_label": "PASSED (Completed)",
+            "knee_vus": 200,
+            "knee_rps": 100,
+            "knee_p95_ms": 42.0,
+            "browser_simulation": True,
+        },
+        "existing-owner",
+    )
+    saved_run = db_mod.db_get_run("browser-sim-run-1", "existing-owner")
+    assert saved_run is not None and bool(saved_run["browser_simulation"]) is True
 
 
 def test_migration_001_up_down_parity_and_clauses() -> None:
@@ -220,9 +272,67 @@ async def test_asyncpg_pool_pgbouncer_configuration_and_ping(monkeypatch: pytest
     assert captured_kwargs["min_size"] == 3
     assert captured_kwargs["max_size"] == 18
     assert captured_kwargs["command_timeout"] == 10.0
+    assert "ssl" not in captured_kwargs
     assert await db_pool.ping_pg_pool(pool) is True
     await db_pool.close_pg_pool()
     assert fake_pool.closed is True
+
+
+@pytest.mark.asyncio
+async def test_asyncpg_verify_full_builds_strict_ssl_context_without_root_crt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ssl
+    from asyncpg import connect_utils
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("PGSSLROOTCERT", raising=False)
+    monkeypatch.setattr(db_pool.Path, "home", classmethod(lambda cls: tmp_path))
+
+    dsn_full = "postgresql://postgres.ref:pw@aws-0-ap.pooler.supabase.com:6543/postgres?sslmode=verify-full"
+    dsn_ca = "postgresql://postgres.ref:pw@aws-0-ap.pooler.supabase.com:6543/postgres?sslmode=verify-ca"
+
+    parse_defaults = dict(
+        host=None, port=None, user=None, password=None, passfile=None, database=None,
+        command_timeout=10.0, statement_cache_size=0, max_cached_statement_lifetime=300,
+        max_cacheable_statement_size=1024 * 15, direct_tls=None, server_settings=None,
+        target_session_attrs=None, krbsrvname=None, gsslib=None, service=None, servicefile=None,
+    )
+
+    # Without fallback, asyncpg rejects ?sslmode=verify-full when ~/.postgresql/root.crt is missing
+    with pytest.raises(db_pool.asyncpg.ClientConfigurationError, match="root.crt"):
+        connect_utils._parse_connect_arguments(dsn=dsn_full, ssl=None, **parse_defaults)
+
+    captured_kwargs: dict[str, object] = {}
+    fake_pool = _FakePgPool()
+
+    async def fake_create_pool(**kwargs):
+        captured_kwargs.update(kwargs)
+        return fake_pool
+
+    monkeypatch.setattr(db_pool.asyncpg, "create_pool", fake_create_pool)
+    cfg = cfg_mod.Settings(PUSHER_MODE="production", DATABASE_URL=dsn_full)
+    await db_pool.close_pg_pool()
+    await db_pool.init_pg_pool(cfg)
+    ssl_ctx = captured_kwargs.get("ssl")
+    assert isinstance(ssl_ctx, ssl.SSLContext)
+    assert ssl_ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ssl_ctx.check_hostname is True
+    await db_pool.close_pg_pool()
+
+    # Parsed cleanly by asyncpg without ClientConfigurationError
+    _addrs, params, _ = connect_utils._parse_connect_arguments(dsn=dsn_full, ssl=ssl_ctx, **parse_defaults)
+    assert params.ssl is ssl_ctx
+
+    ca_ctx = db_pool._resolve_pg_ssl(dsn_ca)
+    assert isinstance(ca_ctx, ssl.SSLContext)
+    assert ca_ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ca_ctx.check_hostname is False
+
+    # Explicit sslrootcert delegates cleanly back to asyncpg
+    assert db_pool._resolve_pg_ssl(dsn_full + "&sslrootcert=/etc/ssl/supabase.crt") is None
 
 
 @pytest.mark.asyncio
@@ -302,6 +412,53 @@ def test_local_db_concurrent_guard_quota_and_burn_registry(isolated_local_db: Pa
     assert outcomes.count("ok") == 3
     assert outcomes.count("quota") == 3
     assert db_mod.db_get_daily_generations_count("dev-alice", time.time() - 86400, "supabase:alice") == 3
+
+
+def test_local_load_start_quota_serializes_and_expires(isolated_local_db, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(db_mod.time, "time", lambda: now)
+    owner = "supabase:quota-owner"
+
+    def attempt(i):
+        try:
+            return db_mod.db_reserve_load_start(owner, f"test-{i}", "quota-guard")
+        except LoadTestQuotaExceededError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert sum(pool.map(attempt, range(8))) == 5
+    assert db_mod.db_reserve_load_start("supabase:other", "other-test", "quota-guard")
+
+    db_mod.init_local_sqlite_tables()
+    with pytest.raises(LoadTestQuotaExceededError) as blocked:
+        db_mod.db_reserve_load_start(owner, "blocked", "quota-guard")
+    assert blocked.value.retry_after == 86_400
+    now += 86_400
+    db_mod.db_burn_guard("quota-guard", "MANUAL_USER_KILL")
+    assert not db_mod.db_reserve_load_start(owner, "revoked-before-start", "quota-guard")
+    assert db_mod.db_reserve_load_start(owner, "after-window", "new-guard")
+
+
+def test_local_load_start_quota_backfills_archived_reports(isolated_local_db):
+    owner = "supabase:legacy-quota"
+    for i in range(5):
+        db_mod.db_save_run({"run_id": f"legacy-run-{i}", "target_url": "https://example.invalid"}, owner)
+    db_mod.db_save_run({"run_id": "old-run", "created_at": time.time() - 90_000}, owner)
+    assert db_mod.db_soft_delete_runs(owner) == 6
+    conn = db_mod.get_sqlite_connection()
+    try:
+        with conn:
+            conn.execute("DROP TABLE load_test_starts;")
+    finally:
+        conn.close()
+    db_mod.init_local_sqlite_tables()
+    conn = db_mod.get_sqlite_connection()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM load_test_starts WHERE user_id = ?;", (owner,)).fetchone()[0] == 5
+    finally:
+        conn.close()
+    with pytest.raises(LoadTestQuotaExceededError):
+        db_mod.db_reserve_load_start(owner, "blocked-after-upgrade", "quota-guard")
 
 
 def test_current_guard_changes_are_conditional(isolated_local_db: Path) -> None:
@@ -430,3 +587,97 @@ async def test_db_async_preserves_request_owner_contextvar(isolated_local_db: Pa
         assert fetched["ram_limit_mb"] == 256
     finally:
         request_owner.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_postgres_repository_target_project_name_dlq_replay_and_dead_code_removed() -> None:
+    assert not hasattr(db_mod.PostgresRepository, "soft_delete_profile")
+    assert not hasattr(db_mod, "db_soft_delete_profile")
+
+    conn = _FakePgConnection()
+    conn.fetchval_results.extend(["supabase:alice", None])
+    conn.fetch_results.extend([
+        [{"id": 7, "entity_type": "test_run", "entity_id": "RUN-7", "status": "pending"}],
+        [
+            {
+                "id": 7,
+                "entity_type": "test_run",
+                "entity_id": "RUN-7",
+                "user_id": "supabase:alice",
+                "payload_json": {"run_id": "RUN-7", "target_url": "https://api.example.com", "guard_id": "PG-1"},
+            },
+            {
+                "id": 8,
+                "entity_type": "unknown_kind",
+                "entity_id": "BAD-8",
+                "user_id": "supabase:alice",
+                "payload_json": "{}",
+            },
+        ],
+    ])
+    conn.fetchrow_results.append({"run_id": "RUN-7", "user_id": "supabase:alice"})
+    repo = db_mod.PostgresRepository(_FakePgPool(conn))
+
+    # save_active_target persists project_name on conflict update and works without guard_id
+    saved_general = await repo.save_active_target(
+        {"target_url": "https://api.example.com/health?token=secret", "project_name": "Pusher API"},
+        "supabase:alice",
+    )
+    assert saved_general is True
+    saved_sandbox_blocked = await repo.save_sandbox_target(
+        {"target_url": "http://127.0.0.1:8000", "project_name": "Sandbox"},
+        "supabase:alice",
+    )
+    assert saved_sandbox_blocked is False
+
+    target_sqls = [(q, args) for q, args in conn.executed if "INSERT INTO active_target_state" in q]
+    assert len(target_sqls) == 2
+    assert "project_name = EXCLUDED.project_name" in target_sqls[0][0]
+    assert "RETURNING user_id" in target_sqls[0][0]
+    assert target_sqls[0][1][-1] is False
+    assert target_sqls[1][1][-1] is True
+
+    # list_dlq + replay idempotently re-saves test_run and flags unsupported entries toward dead-letter cap
+    listed = await repo.list_dlq("pending", limit=25)
+    assert len(listed) == 1
+    assert listed[0]["entity_id"] == "RUN-7"
+
+    outcome = await repo.replay(limit=10)
+    assert outcome == {"replayed": 1, "failed": 1}
+    assert any("SET status = 'replayed'" in q and args == (7,) for q, args in conn.executed)
+    assert any("CASE WHEN retry_count + 1 >= 5 THEN 'dead' ELSE 'pending' END" in q and args[0] == 8 for q, args in conn.executed)
+
+
+@pytest.mark.asyncio
+async def test_dlq_sanitizes_query_strings_and_replays_pending_to_dead_cap(isolated_local_db: Path) -> None:
+    db_mod.db_record_dlq(
+        "test_run",
+        "RUN-DLQ-1",
+        "supabase:alice",
+        {
+            "run_id": "RUN-DLQ-1",
+            "target_url": "https://api.example.invalid/hook?token=secret_dlq_fixture",
+            "guard_id": "PG-1",
+            "step_metrics": [{"name": "Step", "path": "/step?secret=nested"}],
+        },
+        "RuntimeError",
+    )
+    db_mod.db_record_dlq("unknown_entity", "BAD-DLQ-1", "supabase:alice", {}, "unsupported")
+
+    pending = db_mod.db_list_dlq("pending")
+    assert len(pending) == 2
+    assert "secret_dlq_fixture" not in pending[0]["payload_json"]
+    assert "nested" not in pending[0]["payload_json"]
+
+    first_pass = await db_mod.replay_pending_dlq()
+    assert first_pass == {"replayed": 1, "failed": 1}
+    recovered = db_mod.db_get_run("RUN-DLQ-1", "supabase:alice")
+    assert recovered is not None and recovered["target_url"] == "https://api.example.invalid/hook"
+    assert len(db_mod.db_list_dlq("replayed")) == 1
+
+    # Four additional failed attempts promote unsupported entry from pending to dead (5 total tries)
+    for _ in range(4):
+        db_mod.db_replay_dlq()
+    assert not db_mod.db_list_dlq("pending")
+    dead = db_mod.db_list_dlq("dead")
+    assert len(dead) == 1 and dead[0]["retry_count"] == 5

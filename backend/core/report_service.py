@@ -2,29 +2,76 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import math
+import re
 from itertools import groupby
 from statistics import mean
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from backend.core.database import db_compare_run_rows, db_get_run, db_list_runs_page, db_soft_delete_runs, get_postgres_repository
+from backend.core.database import db_compare_run_rows, db_dashboard_runs, db_get_run, db_list_runs_page, db_soft_delete_runs, get_postgres_repository
 from backend.core.db_async import run_db_read, run_db_write
 from backend.core.db_shared import decode_json_field, target_template, to_utc_iso
 from backend.core.logging_utils import redact_sensitive_text
+from backend.core.capacity import MILLISECOND_METRICS_SCOPE
 
 HISTORY_BYTES = 25_000
 SUMMARY_NUMBERS = ("target_vus", "peak_vus", "duration_sec", "elapsed_sec", "peak_rps", "avg_rps", "total_requests")
 COMPARISON_METRICS = ("knee_vus", "peak_rps", "p95_ms", "error_pct")
+_HTTP_ERROR = re.compile(r"http_[45](?:[0-9]{2}|xx)")
+_PART_ERROR_REASONS = {
+    "timeout": "The request exceeded its timeout.",
+    "conn_reset": "The connection was reset.",
+    "conn_refused": "The target refused the connection.",
+    "network_error": "A network error prevented the request from completing.",
+    "dns_error": "The hostname could not be resolved.",
+    "ssl_error": "The TLS connection failed.",
+    "response_too_large": "The response exceeded the size limit.",
+    "extraction_failed": "The response was missing a required journey value.",
+    "unexpected_status": "The HTTP response did not match the expected status.",
+    "invalid_request": "The request did not meet validation requirements.",
+    "unsupported_content_encoding": "The response used an unsupported encoding.",
+    "ssrf_blocked": "The destination did not meet the target policy.",
+    "unknown_error": "The request failed without a recorded cause.",
+}
 
 
 def _number(value: Any) -> int | float | None:
     return value if type(value) in (int, float) and math.isfinite(value) else None
 
 
+def report_p95_exceeded(report: Mapping[str, Any]) -> bool:
+    """Return True when the run's P95 latency exceeded or was noted above its SLA ceiling."""
+    if report.get("p95_sla_exceeded"):
+        return True
+    ceiling = _number(report.get("effective_p95_ceiling_ms"))
+    if ceiling is None or ceiling <= 0:
+        return False
+    p95 = _number(report.get("p95_ms"))
+    if p95 is not None and p95 > ceiling:
+        return True
+    latency = report.get("latency_breakdown")
+    if isinstance(latency, Mapping):
+        lat_p95 = _number(latency.get("p95_ms"))
+        if lat_p95 is not None and lat_p95 > ceiling:
+            return True
+    points = report.get("timeline_points")
+    if isinstance(points, list):
+        return any((_number(pt.get("p95_ms")) or 0) > ceiling for pt in points if isinstance(pt, Mapping))
+    return False
+
+
 def _text(value: Any, limit: int = 256) -> str:
     return redact_sensitive_text(str(value or ""))[:limit]
+
+
+def _text_list(values: Any, *, item_limit: int = 240, max_items: int = 10) -> list[str]:
+    if not isinstance(values, list):
+        return []
+    out = [_text(item, item_limit) for item in values if item is not None and str(item).strip()]
+    return out[:max_items]
 
 
 def _target(value: Any, limit: int = 2048) -> str:
@@ -38,7 +85,12 @@ def _target(value: Any, limit: int = 2048) -> str:
 
 
 def summarize_run(row: dict[str, Any], *, compact: bool = False) -> dict[str, Any]:
-    has_samples = bool(row.get("total_requests")) or row.get("metrics_scope") != "whole_run"
+    has_samples = bool(row.get("total_requests")) or row.get("metrics_scope") not in {"whole_run", MILLISECOND_METRICS_SCOPE}
+    reason = _text(row.get("capacity_reason"), 160 if compact else 256)
+    legacy_observed = row.get("metrics_scope") == "whole_run" and reason.startswith((
+        "Highest observed throughput", "Latency/error inflection appeared",
+    ))
+    measured = _number(row.get("knee_vus")) if row.get("capacity_checked") else None
     return {
         "run_id": row["run_id"],
         "project_name": _text(row.get("project_name"), 80),
@@ -50,8 +102,12 @@ def summarize_run(row: dict[str, Any], *, compact: bool = False) -> dict[str, An
         **{field: _number(row.get(field)) for field in SUMMARY_NUMBERS},
         "p95_ms": _number(row.get("p95_ms")) if has_samples else None,
         "error_pct": _number(row.get("error_pct")) if has_samples else None,
-        "knee_vus": _number(row.get("knee_vus")) if row.get("capacity_checked") else None,
-        "capacity_reason": _text(row.get("capacity_reason"), 160 if compact else 256),
+        "effective_p95_ceiling_ms": _number(row.get("effective_p95_ceiling_ms")),
+        "p95_warn_only": bool(row["p95_warn_only"]) if row.get("p95_warn_only") is not None else None,
+        "p95_sla_exceeded": (bool(row["p95_sla_exceeded"]) if row.get("p95_sla_exceeded") is not None else None) if has_samples else False,
+        "knee_vus": None if legacy_observed else measured,
+        "best_observed_vus": measured if legacy_observed else None,
+        "capacity_reason": f"Historical result. Best observed interval: {measured} VUs." if legacy_observed else reason,
     }
 
 
@@ -75,7 +131,7 @@ def _timeline(row: dict[str, Any]) -> list[dict[str, int | float]]:
     return points
 
 
-def _parts(raw: Any) -> list[dict[str, Any]]:
+def _parts(raw: Any, *, journey: bool = False, ceiling: float = 1500) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     return [
@@ -86,9 +142,43 @@ def _parts(raw: Any) -> list[dict[str, Any]]:
             **{field: _number(part.get(field)) for field in (
                 "total", "failed", "avg_ms", "p95_ms", "error_pct", "first_err_sec", "first_err_vus",
             )},
+            **({field: _number(part.get(field)) for field in ("step_order", "last_status")} if journey else {}),
+            **({} if journey else _part_diagnosis(part, ceiling)),
         }
         for part in raw[:10] if isinstance(part, dict)
     ]
+
+
+def _part_diagnosis(part: dict[str, Any], ceiling: float) -> dict[str, Any]:
+    raw_codes = part.get("codes")
+    codes = {
+        code: count for code, count in raw_codes.items()
+        if type(code) is str and (code in _PART_ERROR_REASONS or _HTTP_ERROR.fullmatch(code))
+        and type(count) is int and count > 0
+    } if isinstance(raw_codes, dict) else {}
+    codes = dict(sorted(codes.items(), key=lambda item: (-item[1], item[0]))[:8])
+    primary = next(iter(codes), "")
+    errors = _number(part.get("error_pct"))
+    p95 = _number(part.get("p95_ms"))
+    slow = p95 is not None and p95 > ceiling * 0.8
+    failed = _number(part.get("failed"))
+    health = None
+    if errors is not None or p95 is not None:
+        if (errors is not None and errors >= 5) or (p95 is not None and p95 > ceiling):
+            health = "Failing"
+        elif failed or slow:
+            health = "Degraded"
+        else:
+            health = "Healthy"
+    if primary.startswith("http_"):
+        reason = f"The endpoint returned HTTP {primary.removeprefix('http_')}."
+    else:
+        reason = _PART_ERROR_REASONS.get(primary)
+    if not reason and slow:
+        reason = "Response latency approached or exceeded the run ceiling."
+    if not reason and failed:
+        reason = "Requests failed without a recorded error code."
+    return {"error_codes": codes, "health": health, "reason": reason}
 
 
 def _endpoint(value: Any) -> str:
@@ -105,6 +195,9 @@ def prepare_report(row: dict[str, Any]) -> dict[str, Any]:
     diagnosis = decode_json_field(row.get("crash_summary_json"), None)
     diagnosis = diagnosis if isinstance(diagnosis, dict) else {}
     failure_breakdown = decode_json_field(row.get("failure_breakdown_json"), [])
+    parts = _parts(failure_breakdown or diagnosis.get("failed_parts"), ceiling=_number(row.get("effective_p95_ceiling_ms")) or 1500)
+    first_part = min((part for part in parts if part["first_err_sec"] is not None),
+                     key=lambda part: part["first_err_sec"], default=None)
     latency = decode_json_field(row.get("latency_breakdown_json"), None)
     latency = latency if isinstance(latency, dict) else {}
     timeline = _timeline(row)
@@ -125,12 +218,18 @@ def prepare_report(row: dict[str, Any]) -> dict[str, Any]:
         "ended_at": to_utc_iso(row.get("ended_at_iso")),
         "timeline_points": timeline,
         "vu_progression": progression,
-        "step_metrics": _parts(decode_json_field(row.get("step_metrics_json"), [])),
-        "failure_breakdown": _parts(failure_breakdown or diagnosis.get("failed_parts")),
+        "step_metrics": _parts(decode_json_field(row.get("step_metrics_json"), []), journey=True),
+        "failure_breakdown": parts,
         "crash_summary": {
             "headline": _text(diagnosis.get("headline")),
-            "first_failure_second": _number(diagnosis.get("first_failure_second")),
-            "first_failure_vus": _number(diagnosis.get("first_failure_vus")),
+            "severity": _text(diagnosis.get("severity"), 24) or None,
+            "dominant_failure_mode": _text(diagnosis.get("dominant_failure_mode"), 40) or None,
+            "first_failure_second": first_part["first_err_sec"] if first_part else _number(diagnosis.get("first_failure_second")),
+            "first_failure_vus": first_part["first_err_vus"] if first_part else _number(diagnosis.get("first_failure_vus")),
+            "first_failure_part": (first_part["name"] or first_part["path"]) if first_part else None,
+            "primary_cause": _text(diagnosis.get("primary_cause")),
+            "evidence": _text_list(diagnosis.get("evidence"), item_limit=200),
+            "recommendations": _text_list(diagnosis.get("recommendations"), item_limit=240),
         },
         "latency_breakdown": {
             key: _number(latency.get(key)) if report["p95_ms"] is not None else None
@@ -148,8 +247,22 @@ def prepare_report(row: dict[str, Any]) -> dict[str, Any]:
             "request_timeout_sec", "ram_mb", "bytes_discarded_mb",
         )},
         "use_journey": bool(row["use_journey"]) if row.get("use_journey") is not None else None,
+        "browser_simulation": bool(row["browser_simulation"]) if row.get("browser_simulation") is not None else None,
+        "p95_warn_only": bool(row["p95_warn_only"]) if row.get("p95_warn_only") is not None else None,
+        "p95_sla_exceeded": bool(row["p95_sla_exceeded"]) if row.get("p95_sla_exceeded") is not None else None,
     })
     return report
+
+
+async def dashboard_scorecard(owner: str) -> dict[str, Any]:
+    repo = get_postgres_repository()
+    rows = await repo.dashboard_runs(owner) if repo else await run_db_read(db_dashboard_runs, owner)
+    latest = rows.get("latest")
+    passing = rows.get("passing")
+    return {
+        "latest": summarize_run(latest, compact=True) if latest else None,
+        "scorecard": summarize_run(passing, compact=True) if passing else None,
+    }
 
 
 async def list_history(owner: str, **filters: Any) -> dict[str, Any]:
@@ -250,5 +363,7 @@ async def clone_config(owner: str, run_id: str) -> dict[str, Any] | None:
                 "ram_limit_mb", "duration_sec", "max_error_pct", "p95_ceiling_ms", "request_timeout_sec",
             ) if row.get(field) is not None},
             **({"cache_bust": bool(row["cache_bust"])} if row.get("cache_bust") is not None else {}),
+            **({"browser_simulation": bool(row["browser_simulation"])} if row.get("browser_simulation") is not None else {}),
+            **({"p95_warn_only": bool(row["p95_warn_only"])} if row.get("p95_warn_only") is not None else {}),
         },
     }

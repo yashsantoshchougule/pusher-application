@@ -1,9 +1,15 @@
+# Hosted/container verification topology only (outside RampPilot's PC-based local execution path).
+# RampPilot's operator console runs locally on Windows via Launch Pusher.cmd / dev-full.mjs --local (PUSHER_MODE=local_app).
 services:
   backend:
     build:
       context: .
       target: backend
-    env_file: .env
+    env_file: ${PUSHER_BACKEND_ENV_FILE:-.env}
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     environment:
       HOST: 0.0.0.0
       PORT: "8000"

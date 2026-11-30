@@ -44,7 +44,7 @@ class JourneyDryRunRequest(BaseModel):
 
 
 def _require_sandbox_mode() -> None:
-    if settings.is_production or settings.pusher_mode != "local_dev":
+    if settings.is_production:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Sandbox endpoints are disabled in production.",

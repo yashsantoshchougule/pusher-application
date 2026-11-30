@@ -35,6 +35,7 @@ def isolated_app_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(cfg_mod.settings, "database_path", db_file)
     monkeypatch.setattr(cfg_mod.settings, "offline_dev", False)
     monkeypatch.setattr(cfg_mod.settings, "supabase_url", "https://auth.example.invalid")
+    monkeypatch.setattr(cfg_mod.settings, "supabase_publishable_key", "")
     monkeypatch.setattr(cfg_mod.settings, "supabase_jwks_url", "https://auth.example.invalid/auth/v1/.well-known/jwks.json")
     monkeypatch.setattr(cfg_mod.settings, "supabase_jwt_secret", "part2-test-hmac-secret-32-bytes-minimum")
     monkeypatch.setattr(cfg_mod.settings, "supabase_secret_key", "sb_secret_never_leak_this_key")
@@ -42,6 +43,7 @@ def isolated_app_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(cfg_mod.settings, "github_client_id", "github-client-456")
     monkeypatch.setattr(jwks_verifier, "_keys_by_kid", {})
     monkeypatch.setattr(jwks_verifier, "_expected_issuer", "https://auth.example.invalid/auth/v1")
+    auth_deps.clear_auth_lookup_cache()
     db_mod.init_local_sqlite_tables()
     return db_file
 
@@ -207,6 +209,11 @@ def test_auth_endpoints_security_headers_and_secret_masking(isolated_app_env: Pa
     with TestClient(app) as client:
         for prefix in ("/api/auth", "/api/v1/auth"):
             assert client.get(f"{prefix}/me").status_code == 401
+            # Ambient cookies must never authenticate API endpoints (Bearer-only parity)
+            client.cookies.set("sb-access-token", token)
+            assert client.get(f"{prefix}/me").status_code == 401
+            assert client.get(f"{prefix}/verified-only").status_code == 401
+            client.cookies.clear()
             me = client.get(f"{prefix}/me", headers={"Authorization": f"Bearer {token}"})
             assert me.status_code == 200
             assert me.json()["user_id"] == "alice"
@@ -219,14 +226,29 @@ def test_auth_endpoints_security_headers_and_secret_masking(isolated_app_env: Pa
             oauth = client.get(f"{prefix}/oauth/config")
             assert oauth.status_code == 200
             assert oauth.json()["google_client_id"] == "google-client-123"
+            assert oauth.json()["scopes"] == {
+                "google": "openid email profile",
+                "github": "read:user user:email",
+            }
+            assert oauth.json()["terms_version"] == "1"
             assert cfg_mod.settings.supabase_secret_key not in oauth.text
+
+            sess = client.get("/api/session", headers={"Authorization": f"Bearer {token}"})
+            assert sess.status_code == 200
+            assert "terms_version" in sess.json()
 
             verified_resp = client.post(f"{prefix}/verify-token", json={"token": token})
             assert verified_resp.status_code == 200 and verified_resp.json()["valid"] is True
 
             assert client.get(f"{prefix}/verified-only", headers={"Authorization": f"Bearer {unconfirmed_token}"}).status_code == 403
             assert client.get(f"{prefix}/admin-only", headers={"Authorization": f"Bearer {token}"}).status_code == 403
+            unconfirmed_admin = _make_hs256_token("admin-unconf", email_confirmed=False, app_metadata={"is_admin": True})
+            assert client.get(f"{prefix}/admin-only", headers={"Authorization": f"Bearer {unconfirmed_admin}"}).status_code == 403
             assert client.get(f"{prefix}/admin-only", headers={"Authorization": f"Bearer {admin_token}"}).status_code == 200
+            mfa_locked = _make_hs256_token("mfa-alice", aal="aal1", app_metadata={"mfa_required": True})
+            mfa_resp = client.post(f"{prefix}/verify-token", json={"token": mfa_locked})
+            assert mfa_resp.status_code == 403
+            assert 'error="mfa_required"' in mfa_resp.headers.get("WWW-Authenticate", "")
 
 
 def _client_with_addr(target_app, *, base_url: str, client_addr: tuple[str, int]) -> TestClient:
@@ -271,17 +293,34 @@ def test_offline_dev_is_loopback_only_and_refused_in_production(
 
 def test_startup_rejects_invalid_modes_and_origins() -> None:
     with pytest.raises(RuntimeError, match="PUSHER_MODE"):
-        cfg_mod.validate_runtime_settings(cfg_mod.Settings(PUSHER_MODE="prod"))
+        cfg_mod.validate_runtime_settings(cfg_mod.Settings(_env_file=None, PUSHER_MODE="prod"))
     for origin in ("*", "https://console.example.com/path", "https://user@console.example.com", "https://example.com:99999"):
         with pytest.raises(RuntimeError, match="ALLOWED_ORIGINS"):
-            cfg_mod.validate_runtime_settings(cfg_mod.Settings(ALLOWED_ORIGINS=[origin]))
-    prod = cfg_mod.Settings(
-        PUSHER_MODE=" PRODUCTION ", DATABASE_URL="postgresql://localhost/pusher",
-        SUPABASE_URL="https://auth.example.com", SUPABASE_JWKS_URL="https://auth.example.com/auth/v1/jwks",
+            cfg_mod.validate_runtime_settings(cfg_mod.Settings(_env_file=None, ALLOWED_ORIGINS=[origin]))
+    prod_base = dict(
+        _env_file=None,
+        PUSHER_MODE=" PRODUCTION ",
+        DATABASE_URL="postgresql://localhost/pusher",
+        SUPABASE_URL="https://auth.example.com",
+        SUPABASE_JWKS_URL="https://auth.example.com/auth/v1/jwks",
+        SUPABASE_PUBLISHABLE_KEY="sb_publishable_prod_valid_key",
+        SUPABASE_SECRET_KEY="sb_secret_prod_valid_key",
         ALLOWED_ORIGINS=["https://console.example.com"],
     )
+    prod = cfg_mod.Settings(**prod_base)
     assert prod.pusher_mode == "production"
     cfg_mod.validate_runtime_settings(prod)
+
+    with pytest.raises(RuntimeError, match="SUPABASE_PUBLISHABLE_KEY"):
+        cfg_mod.validate_runtime_settings(cfg_mod.Settings(**{**prod_base, "SUPABASE_PUBLISHABLE_KEY": ""}))
+    with pytest.raises(RuntimeError, match="SUPABASE_PUBLISHABLE_KEY"):
+        cfg_mod.validate_runtime_settings(cfg_mod.Settings(**{**prod_base, "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_your_key_here"}))
+    with pytest.raises(RuntimeError, match="SUPABASE_SECRET_KEY"):
+        cfg_mod.validate_runtime_settings(cfg_mod.Settings(**{**prod_base, "SUPABASE_SECRET_KEY": ""}))
+    with pytest.raises(RuntimeError, match="SUPABASE_SECRET_KEY"):
+        cfg_mod.validate_runtime_settings(cfg_mod.Settings(**{**prod_base, "SUPABASE_SECRET_KEY": "sb_secret_your_secret_key_here"}))
+    with pytest.raises(RuntimeError, match="SUPABASE_JWT_SECRET"):
+        cfg_mod.validate_runtime_settings(cfg_mod.Settings(**{**prod_base, "SUPABASE_JWT_SECRET": "sb_secret_prod_valid_key"}))
 
 
 def test_unhandled_errors_do_not_log_exception_values(isolated_app_env, monkeypatch, caplog) -> None:
@@ -339,6 +378,55 @@ def test_cgroup_container_ram_clamping_and_system_limits(
         assert body["per_tenant_max_ram_mb"] == 768
 
 
+def test_system_limits_unlock_by_live_host_ram_and_respect_production_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _HostMem:
+        def __init__(self, total_mb: int, available_mb: int) -> None:
+            self.total = total_mb * 1024 * 1024
+            self.available = available_mb * 1024 * 1024
+
+    monkeypatch.setattr(system_limits, "read_linux_cgroup_memory_mb", lambda: None)
+    local_settings = cfg_mod.Settings(pusher_mode="local_dev", offline_dev=True)
+    monkeypatch.setattr(system_limits, "settings", local_settings)
+
+    # 16 GB laptop with 6 GB free unlocks 2 GB and 4 GB cleanly in local_dev
+    monkeypatch.setattr(system_limits.psutil, "virtual_memory", lambda: _HostMem(16384, 6144))
+    full_host = system_limits.host_ram_snapshot()
+    assert full_host["hardware_safe_ram_mb"] == 4096
+    assert full_host["psutil_available_ram_mb"] == 6144
+    assert full_host["max_safe_ram_mb"] == 4096
+    assert full_host["per_tenant_max_ram_mb"] == 4096
+    assert full_host["per_tenant_max_vus"] == full_host["max_worker_vus"]
+    sched = full_host["traffic_schedule"]
+    assert sched["spike_base_ratio"] == system_limits.SPIKE_BASE_RATIO
+    assert sched["spike_start_progress"] == system_limits.SPIKE_START_PROGRESS
+    assert sched["spike_end_progress"] == system_limits.SPIKE_END_PROGRESS
+    assert sched["stress_start_ratio"] == system_limits.STRESS_START_RATIO
+    assert sched["soak_ratio"] == system_limits.SOAK_RATIO
+
+    # 16 GB laptop with 2,400 MB free unlocks 2,048 MB while locking 4,096 MB
+    monkeypatch.setattr(system_limits.psutil, "virtual_memory", lambda: _HostMem(16384, 2400))
+    busy_host = system_limits.host_ram_snapshot()
+    assert busy_host["hardware_safe_ram_mb"] == 4096
+    assert busy_host["max_safe_ram_mb"] == 2400
+    assert busy_host["per_tenant_max_ram_mb"] == 2400
+
+    # Production mode still enforces configured per-tenant quota
+    prod_settings = cfg_mod.Settings(
+        pusher_mode="production",
+        offline_dev=False,
+        database_url="postgresql://postgres:pass@db.example.com:5432/postgres",
+        supabase_url="https://example.supabase.co",
+        supabase_jwks_url="https://example.supabase.co/auth/v1/.well-known/jwks.json",
+        per_tenant_max_ram_mb=1024,
+    )
+    monkeypatch.setattr(system_limits, "settings", prod_settings)
+    prod_host = system_limits.host_ram_snapshot()
+    assert prod_host["max_safe_ram_mb"] == 2400
+    assert prod_host["per_tenant_max_ram_mb"] == 1024
+
+
 def test_profile_crud_51mb_floor_export_and_account_deletion(
     isolated_app_env: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -350,8 +438,17 @@ def test_profile_crud_51mb_floor_export_and_account_deletion(
     monkeypatch.setattr(supabase_admin, "delete_user", delete_mock)
 
     with TestClient(app) as client:
-        # 51 MB floor parity check
+        seeded = client.get("/api/profile", headers=alice_headers)
+        assert seeded.status_code == 200
+        assert seeded.json()["full_name"] == "Ada Lovelace"
+        # 51 MB floor + strict max_length validation (422 rather than silent truncation)
         assert client.put("/api/profile", headers=alice_headers, json={"default_ram_ceiling_mb": 50}).status_code == 422
+        for field_name, limit in (
+            ("full_name", 100), ("username", 50), ("role_title", 80),
+            ("organization", 100), ("github_username", 60), ("bio_notes", 1000),
+        ):
+            oversized = client.put("/api/profile", headers=alice_headers, json={field_name: "x" * (limit + 1)})
+            assert oversized.status_code == 422, f"{field_name} exceeded {limit} chars without 422"
         ok = client.put(
             "/api/profile?user_key=spoofed",
             headers={**alice_headers, "X-User-Key": "spoofed"},
@@ -360,6 +457,14 @@ def test_profile_crud_51mb_floor_export_and_account_deletion(
         assert ok.status_code == 200
         assert ok.json()["user_key"] == "supabase:alice"
         assert ok.json()["default_ram_ceiling_mb"] == 51
+        assert seeded.json()["contact_email"] == ""
+        for invalid in ("not-an-email", "alice@example..com", "name <alice@example.com>"):
+            assert client.put("/api/profile", headers=alice_headers, json={"contact_email": invalid}).status_code == 422
+        contact = "ops+alice@example.com"
+        changed = client.put("/api/profile", headers=alice_headers, json={
+            "contact_email": contact, "email": "spoofed@example.com",
+        }).json()
+        assert changed["contact_email"] == contact and changed["email"] == "alice@example.com"
         assert db_mod.db_get_profile("spoofed") is None
         for avatar in ("http://example.test/avatar.png", "https://name:secret@example.test/avatar.png", "javascript:alert(1)"):
             assert client.put("/api/profile", headers=alice_headers, json={"avatar_url": avatar}).status_code == 422
@@ -379,11 +484,14 @@ def test_profile_crud_51mb_floor_export_and_account_deletion(
         assert partial.status_code == 200
         assert partial.json()["organization"] == "Pusher Cloud"
         assert partial.json()["email"] == "alice@example.com"
+        assert partial.json()["contact_email"] == contact
+        assert client.get("/api/profile", headers=alice_headers).json()["full_name"] == "Alice Updated"
 
         # Tenant isolation from bob
         bob_prof = client.get("/api/profile", headers=bob_headers).json()
         assert bob_prof["user_key"] == "supabase:bob"
         assert bob_prof["full_name"] != "Alice Updated"
+        assert bob_prof["contact_email"] == ""
 
         # Data export (Clause #85)
         for index in range(101):
@@ -393,8 +501,10 @@ def test_profile_crud_51mb_floor_export_and_account_deletion(
         exp_data = exported.json()
         assert exp_data["operator_id"] == "supabase:alice"
         assert exp_data["profile"]["full_name"] == "Alice Updated"
+        assert exp_data["profile"]["contact_email"] == contact
         assert len(exp_data["test_runs"]) == 101
         assert len({entry["run_id"] for entry in exp_data["test_runs"]}) == 101
+        assert client.put("/api/profile", headers=alice_headers, json={"contact_email": ""}).json()["contact_email"] == ""
 
         # Burn guard tombstone survives account deletion (Clause #13 + #84)
         db_mod.db_burn_guard("PG-PERM-BURN", "MANUAL_KILL")
@@ -427,7 +537,11 @@ def test_healthz_readyz_rate_limiter_and_redacted_json_logs(
 ) -> None:
     with TestClient(app) as client:
         assert client.get("/healthz").json()["status"] == "alive"
-        assert client.get("/readyz").json() == {"status": "ready", "database": "local_dev_sqlite"}
+        assert client.get("/readyz").json() == {
+            "status": "ready",
+            "database": "local_dev_sqlite",
+            "execution_location": "local_pc",
+        }
 
         # Simulate PostgreSQL outage on /readyz -> 503
         monkeypatch.setattr(cfg_mod.settings, "pusher_mode", "production")
@@ -461,3 +575,86 @@ def test_healthz_readyz_rate_limiter_and_redacted_json_logs(
     assert parsed["user_id"].startswith("op:")
     assert "alice-uuid" not in parsed["user_id"]
     assert "super.jwt.token" not in parsed["msg"]
+
+
+def test_mfa_assurance_enforced_server_side_for_rest_and_ws(
+    isolated_app_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setattr(cfg_mod.settings, "supabase_publishable_key", "sb_publishable_mfa_test")
+    aal1_tok = _make_hs256_token("alice", email="alice@example.com", aal="aal1")
+    aal2_tok = _make_hs256_token("alice", email="alice@example.com", aal="aal2")
+    claim_locked_tok = _make_hs256_token(
+        "bob", email="bob@example.com", aal="aal1", app_metadata={"mfa_enabled": True}
+    )
+
+    lookups = 0
+
+    class _MockResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=httpx.Request("GET", "https://auth.example.invalid"), response=httpx.Response(self.status_code))
+
+        def json(self) -> dict:
+            return self._payload
+
+    user_factors: list[dict] = [{"id": "fac-1", "factor_type": "totp", "status": "verified"}]
+    fail_network = False
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str, headers: dict | None = None):
+            nonlocal lookups
+            lookups += 1
+            if fail_network:
+                raise httpx.ConnectError("gotrue down")
+            return _MockResp(200, {"id": "alice", "email_confirmed_at": "2026-01-01T00:00:00Z", "factors": user_factors})
+
+    monkeypatch.setattr("backend.api.auth_deps.httpx.AsyncClient", _MockClient)
+
+    with TestClient(app) as client:
+        # Claim/app_metadata flag rejects aal1 even without querying GoTrue
+        claim_resp = client.get("/api/session", headers={"Authorization": f"Bearer {claim_locked_tok}"})
+        assert claim_resp.status_code == 403
+        assert 'error="mfa_required"' in claim_resp.headers.get("WWW-Authenticate", "")
+        assert lookups == 0
+
+        # Enrolled factor on Supabase rejects aal1 REST + WS
+        for _ in range(2):
+            denied = client.get("/api/session", headers={"Authorization": f"Bearer {aal1_tok}"})
+            assert denied.status_code == 403
+            assert 'error="mfa_required"' in denied.headers.get("WWW-Authenticate", "")
+        assert lookups == 1  # cached cleanly for identical token digest
+        assert client.get("/api/profile", headers={"Authorization": f"Bearer {aal1_tok}"}).status_code == 403
+
+        with pytest.raises(Exception):
+            with client.websocket_connect("/api/load/ws", subprotocols=["bearer", aal1_tok]):
+                pass
+
+        # Upgraded aal2 session succeeds cleanly with zero extra GoTrue factor calls
+        ok = client.get("/api/session", headers={"Authorization": f"Bearer {aal2_tok}"})
+        assert ok.status_code == 200
+        assert ok.json()["mfa_verified"] is True
+        assert lookups == 1
+
+        # Production mode fails closed (503) if Supabase user factor lookup is unreachable
+        auth_deps.clear_auth_lookup_cache()
+        monkeypatch.setattr(cfg_mod.settings, "pusher_mode", "production")
+        monkeypatch.setattr("backend.api.auth_deps.operator_deletion", AsyncMock(return_value=None))
+        fail_network = True
+        down = client.get("/api/session", headers={"Authorization": f"Bearer {aal1_tok}"})
+        assert down.status_code == 503

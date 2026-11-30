@@ -114,9 +114,11 @@ def origin(url: httpx.URL) -> tuple[str, str, int]:
 
 
 def sandbox_target(value: str) -> httpx.URL:
-    """Allow configured local_dev loopback sandbox targets only outside production."""
-    if settings.is_production or settings.pusher_mode != "local_dev":
-        raise DestinationError("Sandbox targets are available only in local development.")
+    """Allow configured local loopback sandbox targets only outside production."""
+    if settings.is_production:
+        raise DestinationError(
+            "Sandbox targets are disabled in production (available only in local development or local PC mode)."
+        )
     url = parse_target(value, allow_local=True)
     builtin = parse_target(f"http://127.0.0.1:{settings.port}", allow_local=True)
     if url.host in {"sandbox.pusher.local", "api.myproject.dev"} and url.port is None:
@@ -369,7 +371,7 @@ class TargetTransport(httpx.AsyncHTTPTransport):
             return True
         if (
             settings.is_production
-            or settings.pusher_mode != "local_dev"
+            or settings.pusher_mode not in {"local_dev", "local_app"}
             or settings.port != self._sandbox_port
             or tuple(settings.sandbox_origins) != self._sandbox_origins_tuple
         ):

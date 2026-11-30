@@ -19,6 +19,7 @@ High-throughput asynchronous HTTP load generator capable of scaling thousands of
    - Interactive **Live Dry Run** with stop control; sensitive inputs remain in transient tab memory rather than persisting plaintext secrets to DB reports.
 5. **Concurrent Multi-Tenant Admission (`RunManager`, `system_router.py`, `load_router.py`)**:
    - Validates `ram_limit_mb` (`51 MB`–`4,096 MB`, bounded by `75%` effective container/host RAM), VU capacity (`floor((ram - 50) / 0.20)`), `70%` OS FD cap, and shared multi-tenant VU + RAM reservations before launching.
+   - Allows five admitted load-test starts per account in a rolling 24-hour window. Dashboard and API Builder load runs share the quota. Dry runs do not consume slots. Stopping a test or archiving its report leaves its start in the quota.
    - Non-blocking DB writes via `db_async.py`.
 
 ## Key Endpoints & Views

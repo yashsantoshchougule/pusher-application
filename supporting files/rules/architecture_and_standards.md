@@ -7,7 +7,7 @@
 ## 1. Purpose & Application Scope (Strictly Web Application — Not a Website)
 **Pusher Web Application** is an authenticated, multi-tenant load-testing and server capacity diagnostics **web application**.
 * **No Website / Brochure Pages**: There is no marketing homepage, pricing brochure page, blog, SEO landing funnel, or static `website` view inside this application. Unauthenticated traffic routes directly to the **Application Sign-In Gate** (and `/auth/forgot`, `/auth/recovery`, `/terms` functional account routes).
-* **Target Environment**: Engineered for production multi-user cloud deployment (SaaS container / VM control plane + managed PostgreSQL) as well as isolated `PUSHER_MODE=local_dev` engineering verification.
+* **Target Environment**: Engineered for RampPilot's PC-based local execution runtime (`PUSHER_MODE=local_app` — single loopback origin on `127.0.0.1` serving the compiled `frontend/dist` SPA alongside the local coordinator/workers running on `This PC`, preserving Supabase cloud sign-in while blocking hosted load fallback), isolated `PUSHER_MODE=local_dev` engineering verification, and containerized `PUSHER_MODE=production` hosted verification (`compose.yaml` / `Caddyfile`, outside the PC release path).
 
 ---
 

@@ -13,7 +13,7 @@ from backend.api.auth_deps import require_operator
 from backend.core.db_shared import utc_now_iso
 from backend.core.jwks_verifier import AuthenticatedUser
 from backend.core.pdf_report_service import render_run_pdf, safe_pdf_slug
-from backend.core.report_service import archive_history, clone_config, compare_reports, list_history, read_report
+from backend.core.report_service import archive_history, clone_config, compare_reports, dashboard_scorecard, list_history, read_report
 
 router = APIRouter(prefix="/api", tags=["Run reports"])
 Actor = Annotated[AuthenticatedUser, Depends(require_operator)]
@@ -30,6 +30,11 @@ def _found(report):
     if report is None:
         raise HTTPException(status_code=404, detail="The run was not found.")
     return report
+
+
+@router.get("/dashboard/scorecard")
+async def scorecard(actor: Actor):
+    return await dashboard_scorecard(actor.user_id)
 
 
 @router.get("/history")

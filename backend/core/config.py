@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import ipaddress
+import os
 from pathlib import Path
+import sys
 from urllib.parse import unquote, urlsplit
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 ENV_FILE = ROOT_DIR / ".env"
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+VALID_PUSHER_MODES = frozenset({"local_dev", "local_app", "production"})
 
 MAX_RAM_BUDGET_MB = 4 * 1024
 MIN_RAM_FLOOR_MB = 51
@@ -54,12 +59,34 @@ def max_safe_ram_budget_mb(total_ram_mb: int, cgroup_limit_mb: int | None = None
     return min(MAX_RAM_BUDGET_MB, int(effective_mb * 0.75))
 
 
+def default_app_data_dir() -> Path:
+    """Return the per-user application-data directory for packaged/local PC settings."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    return base / "RampPilot"
+
+
+def _is_loopback_host(value: str) -> bool:
+    host = value.strip().strip("[]").rstrip(".").lower()
+    if not host:
+        return False
+    if host in LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class Settings(BaseSettings):
     # Supabase & PostgreSQL Persistence
     database_url: str = Field(default="", alias="DATABASE_URL")
     require_postgres: bool = Field(default=False, alias="PUSHER_REQUIRE_POSTGRES")
     db_pool_min_size: int = Field(default=2, ge=1, le=50, alias="DB_POOL_MIN_SIZE")
     db_pool_max_size: int = Field(default=20, ge=1, le=100, alias="DB_POOL_MAX_SIZE")
+    ops_alert_webhook: str = Field(default="", alias="PUSHER_OPS_ALERT_WEBHOOK")
 
     supabase_url: str = Field(default="", alias="SUPABASE_URL")
     supabase_publishable_key: str = Field(default="", alias="SUPABASE_PUBLISHABLE_KEY")
@@ -78,6 +105,8 @@ class Settings(BaseSettings):
     port: int = Field(default=8000, ge=1, le=65535, alias="PORT")
     host: str = Field(default="127.0.0.1", alias="HOST")
     database_path: Path | None = Field(default=None, alias="PUSHER_DB_PATH")
+    app_data_dir: Path | None = Field(default=None, alias="PUSHER_APP_DATA_DIR")
+    serve_ui: bool = Field(default=False, alias="PUSHER_SERVE_UI")
     offline_dev: bool = Field(default=False, alias="PUSHER_OFFLINE_DEV")
     sandbox_origins: list[str] = Field(
         default_factory=lambda: ["http://127.0.0.1:8080", "http://localhost:8080"],
@@ -113,22 +142,63 @@ class Settings(BaseSettings):
     def _normalize_mode(cls, value: str) -> str:
         return value.strip().lower()
 
+    @field_validator("ops_alert_webhook")
+    @classmethod
+    def _validate_ops_webhook(cls, value: str) -> str:
+        if value and not _valid_web_url(value, https_only=True, origin_only=False):
+            raise ValueError("Use an HTTPS operations webhook URL without embedded credentials.")
+        return value
+
     @property
     def is_production(self) -> bool:
         return self.pusher_mode.strip().lower() == "production"
 
     @property
+    def is_local_app(self) -> bool:
+        return self.pusher_mode.strip().lower() == "local_app"
+
+    @property
+    def is_local_dev(self) -> bool:
+        return self.pusher_mode.strip().lower() == "local_dev"
+
+    @property
+    def execution_location(self) -> str:
+        return "hosted" if self.is_production else "local_pc"
+
+    @property
+    def runtime_profile(self) -> str:
+        if self.is_production:
+            return "hosted"
+        return "local_pc" if self.is_local_app else "local_dev"
+
+    @property
     def uses_postgres(self) -> bool:
+        # Part 1 local_app runtime never activates a direct owner PostgreSQL pooler from .env.
+        if self.is_local_app:
+            return False
         return self.database_url.strip().lower().startswith(("postgresql://", "postgres://"))
+
+    def resolved_app_data_dir(self) -> Path:
+        if self.app_data_dir is not None:
+            return self.app_data_dir.resolve()
+        return default_app_data_dir().resolve()
 
     def resolved_sqlite_path(self) -> Path:
         if self.database_path is not None:
             return self.database_path.resolve()
+        if self.is_local_app:
+            return (self.resolved_app_data_dir() / "local_runtime.db").resolve()
         return (ROOT_DIR / "backend" / "pusher_runs.db").resolve()
 
 
 def validate_database_settings(cfg: Settings) -> None:
     """Validate hosted PostgreSQL configuration before opening a connection."""
+    if cfg.is_local_app:
+        if cfg.require_postgres:
+            raise RuntimeError(
+                "PUSHER_MODE=local_app runs locally on loopback and does not use PUSHER_REQUIRE_POSTGRES=true."
+            )
+        return
     if cfg.is_production and not cfg.uses_postgres:
         raise RuntimeError(
             "PUSHER_MODE=production requires a valid PostgreSQL DATABASE_URL (Supabase pooler); SQLite is prohibited."
@@ -146,10 +216,26 @@ def validate_database_settings(cfg: Settings) -> None:
 
 
 def validate_runtime_settings(cfg: Settings) -> None:
-    """Validate full startup configuration before serving production traffic."""
-    if cfg.pusher_mode not in {"local_dev", "production"}:
-        raise RuntimeError("PUSHER_MODE must be local_dev or production.")
+    """Validate full startup configuration before serving traffic."""
+    if cfg.pusher_mode not in VALID_PUSHER_MODES:
+        raise RuntimeError("PUSHER_MODE must be local_dev, local_app, or production.")
     validate_database_settings(cfg)
+    if cfg.is_local_app:
+        if cfg.offline_dev:
+            raise RuntimeError("PUSHER_OFFLINE_DEV=true is forbidden when PUSHER_MODE=local_app.")
+        if not _is_loopback_host(cfg.host):
+            raise RuntimeError("PUSHER_MODE=local_app must bind to a loopback host (127.0.0.1, localhost, or ::1).")
+        if not cfg.allowed_origins:
+            raise RuntimeError("PUSHER_MODE=local_app requires explicit loopback origins in ALLOWED_ORIGINS.")
+        if cfg.supabase_url.strip() and not _valid_web_url(cfg.supabase_url.rstrip("/"), https_only=True, origin_only=True):
+            raise RuntimeError("Configure a valid HTTPS URL for SUPABASE_URL.")
+        if cfg.supabase_jwks_url.strip() and not _valid_web_url(cfg.supabase_jwks_url, https_only=True, origin_only=False):
+            raise RuntimeError("Configure a valid HTTPS URL for SUPABASE_JWKS_URL.")
+        for origin_value in cfg.allowed_origins:
+            if not _valid_web_url(origin_value, https_only=False, origin_only=True) or not _is_loopback_host(
+                urlsplit(origin_value).hostname or ""
+            ):
+                raise RuntimeError("PUSHER_MODE=local_app permits only exact loopback origins in ALLOWED_ORIGINS.")
     if cfg.is_production:
         if cfg.offline_dev:
             raise RuntimeError("PUSHER_OFFLINE_DEV=true is strictly forbidden when PUSHER_MODE=production.")
@@ -159,6 +245,14 @@ def validate_runtime_settings(cfg: Settings) -> None:
             cfg.supabase_jwks_url, https_only=True, origin_only=False,
         ):
             raise RuntimeError("Configure valid HTTPS URLs for Supabase Auth and JWKS.")
+        pub_key = cfg.supabase_publishable_key.strip()
+        if not pub_key or "your_key_here" in pub_key.lower() or "your-" in pub_key.lower():
+            raise RuntimeError("PUSHER_MODE=production requires a valid SUPABASE_PUBLISHABLE_KEY.")
+        secret_key = cfg.supabase_secret_key.strip()
+        if not secret_key or "your_secret_key_here" in secret_key.lower() or "your-" in secret_key.lower():
+            raise RuntimeError("PUSHER_MODE=production requires a valid SUPABASE_SECRET_KEY.")
+        if cfg.supabase_jwt_secret.strip() and secret_key == cfg.supabase_jwt_secret.strip():
+            raise RuntimeError("SUPABASE_JWT_SECRET must not reuse SUPABASE_SECRET_KEY.")
         if not cfg.allowed_origins:
             raise RuntimeError("Configure at least one HTTPS browser origin in ALLOWED_ORIGINS.")
     if any(not _valid_web_url(value, https_only=cfg.is_production, origin_only=True) for value in cfg.allowed_origins):

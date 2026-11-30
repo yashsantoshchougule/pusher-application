@@ -47,6 +47,11 @@
 .journey-help p { margin-top: 6px; }
 .app-shell .journey-page .journey-step { padding: 12px; }
 .journey-step legend { padding-inline: 5px; font-weight: 700; }
+.journey-step-head { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.journey-step-head > label:first-of-type { flex: 1 1 10rem; }
+.journey-step-head .journey-mode { align-self: center; }
+.journey-log .result-list li { gap: 8px; flex-wrap: wrap; }
+.journey-step-error { color: var(--danger); }
 
 .app-shell .journey-page .add-step:not(.quiet) {
   min-height: 40px;

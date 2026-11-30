@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
+import html
+from http.cookies import SimpleCookie
 import ipaddress
 import re
 import socket
@@ -32,10 +34,84 @@ CHUNK_SIZE_BYTES = 4096
 MAX_BODY_BYTES = 4096
 INVALID_HEADER_VALUE = re.compile(r"[\x00-\x1f\x7f]")
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MB hard stream abort
+ASSET_DISCOVERY_MAX_BYTES = 65_536  # Bounded 64 KB HTML header/tag scan without DOM storage
+MAX_EXTRACTED_ASSETS_PER_PAGE = 24
+MAX_COOKIES_PER_VU = 16
+MAX_COOKIE_VALUE_LEN = 1024
 ERROR_PREVIEW_BYTES = 512  # Memory rule 4.3: cap stored error/WAF snippet to 512 bytes
 DEFAULT_UA = "Mozilla/5.0 (compatible; PusherLoadEngine/2.0; +https://pusher.internal)"
 _WAF_HEADERS = ("cf-ray", "cf-chl-bypass", "x-amzn-errortype", "x-akamai-transformed", "x-datadome")
 CDN_CACHE_HIT_VALUES = frozenset({"HIT", "REFRESH_HIT", "TCP_HIT", "TCP_MEM_HIT", "TCP_IMS_HIT", "MEM_HIT", "REVALIDATED"})
+
+_SCRIPT_SRC_RE = re.compile(r"""<script\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""", re.IGNORECASE)
+_IMG_SRC_RE = re.compile(r"""<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""", re.IGNORECASE)
+_LINK_TAG_RE = re.compile(r"""<link\b([^>]+)>""", re.IGNORECASE)
+_ATTR_HREF_RE = re.compile(r"""\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""", re.IGNORECASE)
+_ATTR_REL_RE = re.compile(r"""\brel\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""", re.IGNORECASE)
+_ASSET_LINK_RELS = frozenset({"stylesheet", "preload", "modulepreload", "icon", "shortcut"})
+
+
+def extract_same_origin_assets(
+    html_snippet: str,
+    page_url: str,
+    base_origin: tuple[str, str, int],
+    *,
+    allow_local: bool,
+    limit: int = MAX_EXTRACTED_ASSETS_PER_PAGE,
+) -> list[str]:
+    """Extract bounded same-origin script, stylesheet, preload, and image URLs from HTML."""
+    candidates: list[str] = []
+    for match in _SCRIPT_SRC_RE.finditer(html_snippet):
+        candidates.append(next((g for g in match.groups() if g), ""))
+    for match in _LINK_TAG_RE.finditer(html_snippet):
+        attrs = match.group(1)
+        rel_match = _ATTR_REL_RE.search(attrs)
+        rel_raw = next((g for g in rel_match.groups() if g), "") if rel_match else ""
+        rels = {part.strip().lower() for part in rel_raw.split() if part.strip()}
+        if not rels & _ASSET_LINK_RELS:
+            continue
+        href_match = _ATTR_HREF_RE.search(attrs)
+        if href_match:
+            candidates.append(next((g for g in href_match.groups() if g), ""))
+    for match in _IMG_SRC_RE.finditer(html_snippet):
+        candidates.append(next((g for g in match.groups() if g), ""))
+
+    assets: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        cleaned = html.unescape(raw).strip()
+        if not cleaned or cleaned.startswith(("#", "data:", "blob:", "javascript:", "mailto:")):
+            continue
+        resolved = urllib.parse.urljoin(page_url, cleaned)
+        try:
+            parsed = parse_target(resolved, allow_local=allow_local)
+        except DestinationError:
+            continue
+        if origin(parsed) != base_origin:
+            continue
+        normalized = str(parsed)
+        if normalized not in seen:
+            seen.add(normalized)
+            assets.append(normalized)
+            if len(assets) >= limit:
+                break
+    return assets
+
+
+def _parse_set_cookie_pairs(raw_headers: Sequence[str]) -> list[tuple[str, str]]:
+    """Extract compact name=value cookie pairs without retaining full cookie metadata."""
+    pairs: list[tuple[str, str]] = []
+    for raw in raw_headers[:MAX_COOKIES_PER_VU]:
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:
+            continue
+        for name, morsel in jar.items():
+            val = str(morsel.value or "")
+            if name and len(val) <= MAX_COOKIE_VALUE_LEN and not INVALID_HEADER_VALUE.search(val):
+                pairs.append((name, val))
+    return pairs[:MAX_COOKIES_PER_VU]
 
 
 def get_fast_loop_factory():
@@ -214,7 +290,7 @@ class AiohttpLoadClient:
             cookie_jar=aiohttp.DummyCookieJar(),
             auto_decompress=False,
             read_bufsize=CHUNK_SIZE_BYTES,
-            headers={"User-Agent": DEFAULT_UA, "Accept-Encoding": "identity"},
+            headers={"User-Agent": DEFAULT_UA},
         )
         return self
 
@@ -233,17 +309,26 @@ class AiohttpLoadClient:
         body: str | bytes | None = None,
         capture: bool = False,
         capture_max_bytes: int = CHUNK_SIZE_BYTES,
+        extract_assets: bool = False,
+        browser_headers: bool = False,
+        capture_cookies: bool = False,
     ) -> dict[str, Any]:
         """Execute one HTTP request, streaming body in 4 KB chunks with 10 MB abort and 512 B error preview."""
         if self._session is None:
             raise RuntimeError("AiohttpLoadClient must be entered via async with before requests.")
 
         req_headers = dict(headers) if headers else {}
+        if browser_headers:
+            req_headers.setdefault("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            req_headers.setdefault("Accept-Encoding", "identity" if extract_assets else "gzip, deflate, br")
+        else:
+            req_headers.setdefault("Accept-Encoding", "identity")
         t0 = time.perf_counter()
         ttfb_ms = 0.0
         bytes_discarded = 0
         captured_buf = bytearray()
         preview_buf = bytearray()
+        asset_buf = bytearray()
 
         try:
             parsed = parse_target(url, allow_local=self.is_sandbox)
@@ -266,6 +351,7 @@ class AiohttpLoadClient:
                 cache_hit = is_cdn_cache_hit(resp.headers)
                 identity_encoding = resp.headers.get("Content-Encoding", "").strip().lower() in ("", "identity")
                 capture_limit = min(capture_max_bytes, CHUNK_SIZE_BYTES) if capture else 0
+                is_html = extract_assets and "text/html" in resp.headers.get("Content-Type", "").lower()
                 async for chunk in resp.content.iter_chunked(CHUNK_SIZE_BYTES):
                     bytes_discarded += len(chunk)
                     if bytes_discarded > MAX_RESPONSE_BYTES:
@@ -286,6 +372,8 @@ class AiohttpLoadClient:
                         continue
                     if len(captured_buf) < capture_limit:
                         captured_buf.extend(chunk[:capture_limit - len(captured_buf)])
+                    if is_html and resp.status < 400 and len(asset_buf) < ASSET_DISCOVERY_MAX_BYTES:
+                        asset_buf.extend(chunk[:ASSET_DISCOVERY_MAX_BYTES - len(asset_buf)])
                     if resp.status >= 400 and len(preview_buf) < ERROR_PREVIEW_BYTES:
                         remaining = ERROR_PREVIEW_BYTES - len(preview_buf)
                         preview_buf.extend(chunk[:remaining])
@@ -293,6 +381,16 @@ class AiohttpLoadClient:
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 preview_text = preview_buf.decode("utf-8", errors="ignore")[:ERROR_PREVIEW_BYTES]
                 captured_text = captured_buf.decode("utf-8", errors="ignore") if capture else ""
+                assets: list[str] = []
+                if asset_buf:
+                    assets = extract_same_origin_assets(
+                        asset_buf.decode("utf-8", errors="ignore"),
+                        str(parsed),
+                        self._pinned_origin,
+                        allow_local=self.is_sandbox,
+                    )
+                    asset_buf.clear()
+                set_cookies = _parse_set_cookie_pairs(resp.headers.getall("Set-Cookie", [])) if capture_cookies else []
                 err_code = ""
                 if resp.status == 403:
                     waf = any(name in resp.headers for name in _WAF_HEADERS) or is_waf_block_preview(preview_text)
@@ -317,6 +415,8 @@ class AiohttpLoadClient:
                     "preview": preview_text,
                     "captured_text": captured_text,
                     "headers": {k.lower(): v for k, v in resp.headers.items()} if capture else {},
+                    **({"assets": assets} if extract_assets else {}),
+                    **({"set_cookies": set_cookies} if capture_cookies and set_cookies else {}),
                 }
         except (asyncio.TimeoutError, TimeoutError, DestinationTimeoutError):
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)

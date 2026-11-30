@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -20,18 +21,32 @@ from backend.core.profile_service import (
 
 router = APIRouter(prefix="/api/profile", tags=["User Profile"])
 _avatar_url = TypeAdapter(HttpUrl)
+_contact_email = re.compile(r"[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+")
 
 
 class ProfileUpdateRequest(BaseModel):
-    email: Optional[str] = None
-    full_name: Optional[str] = None
-    username: Optional[str] = None
-    role_title: Optional[str] = None
-    organization: Optional[str] = None
-    github_username: Optional[str] = None
+    email: Optional[str] = Field(default=None, max_length=150)
+    contact_email: Optional[str] = Field(default=None, max_length=254)
+    full_name: Optional[str] = Field(default=None, max_length=100)
+    username: Optional[str] = Field(default=None, max_length=50)
+    role_title: Optional[str] = Field(default=None, max_length=80)
+    organization: Optional[str] = Field(default=None, max_length=100)
+    github_username: Optional[str] = Field(default=None, max_length=60)
     avatar_url: Optional[str] = Field(default=None, max_length=300)
-    bio_notes: Optional[str] = None
+    bio_notes: Optional[str] = Field(default=None, max_length=1000)
     default_ram_ceiling_mb: Optional[int] = Field(default=None, ge=MIN_RAM_FLOOR_MB, le=MAX_RAM_BUDGET_MB)
+
+    @field_validator("contact_email")
+    @classmethod
+    def validate_contact_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if value:
+            local = value.partition("@")[0]
+            if not _contact_email.fullmatch(value) or local.startswith(".") or local.endswith(".") or ".." in local:
+                raise ValueError("Enter a valid contact email address.")
+        return value
 
     @field_validator("avatar_url")
     @classmethod
@@ -47,7 +62,9 @@ class ProfileUpdateRequest(BaseModel):
 @router.get("")
 @router.get("/")
 async def get_profile(actor: AuthenticatedUser = Depends(require_operator)) -> dict[str, Any]:
-    return await async_get_or_create_profile(user_key=actor.user_id, email=actor.email or "")
+    parts = (actor.metadata.get("first_name"), actor.metadata.get("last_name"))
+    full_name = " ".join(part.strip()[:50] for part in parts if isinstance(part, str) and part.strip())
+    return await async_get_or_create_profile(user_key=actor.user_id, email=actor.email or "", full_name=full_name)
 
 
 @router.put("")

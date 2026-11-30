@@ -2,7 +2,10 @@ FROM python:3.12-slim-bookworm AS backend
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOST=0.0.0.0 PORT=8000 PUSHER_MODE=production
 WORKDIR /app
 COPY backend/requirements.txt /tmp/pusher-requirements.txt
-RUN python -m pip install --no-cache-dir --no-deps -r /tmp/pusher-requirements.txt \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates fonts-noto-core fonts-wqy-microhei \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir --no-deps -r /tmp/pusher-requirements.txt \
     && useradd --system --create-home pusher
 COPY backend ./backend
 COPY migrations ./migrations
@@ -15,7 +18,9 @@ FROM node:24-alpine AS frontend-build
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
-COPY frontend ./
+COPY frontend/index.html frontend/*.config.js ./
+COPY frontend/src ./src
+COPY frontend/public ./public
 ARG VITE_SUPABASE_URL
 ARG VITE_SUPABASE_ANON_KEY
 ENV VITE_SUPABASE_URL=$VITE_SUPABASE_URL VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY

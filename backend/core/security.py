@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import time
 from fastapi import Request
+from starlette.requests import HTTPConnection
 
 from backend.core.jwks_verifier import AuthError
 
@@ -68,9 +69,9 @@ auth_rate_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60)
 api_rate_limiter = SlidingWindowRateLimiter(max_requests=300, window_seconds=60)
 
 
-def extract_bearer_token(request: Request) -> str:
-    """Extract JWT strictly from Authorization Bearer header or Supabase auth cookie."""
-    auth_header = request.headers.get("Authorization")
+def extract_bearer_token(connection: HTTPConnection) -> str:
+    """Extract JWT strictly from Authorization Bearer header (zero ambient cookie fallback)."""
+    auth_header = connection.headers.get("Authorization")
     if auth_header:
         parts = auth_header.strip().split()
         if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1]:
@@ -81,12 +82,8 @@ def extract_bearer_token(request: Request) -> str:
             error_code="invalid_header",
         )
 
-    cookie_token = request.cookies.get("sb-access-token") or request.cookies.get("supabase-auth-token")
-    if cookie_token:
-        return cookie_token
-
     raise AuthError(
-        detail="Missing Authorization Bearer token or auth cookie.",
+        detail="A verified Bearer session is required.",
         status_code=401,
         error_code="missing_token",
     )

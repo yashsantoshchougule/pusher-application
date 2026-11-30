@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -10,12 +11,17 @@ import time
 from typing import Any
 import zlib
 
+import asyncpg
+
 from backend.core.config import settings
 from backend.core.db_pool import get_pg_pool
 from backend.core.db_shared import (
     GuardActiveConflictError,
     GuardIdentifierConflictError,
     GuardQuotaExceededError,
+    LOAD_TEST_WINDOW_SECONDS,
+    MAX_LOAD_TEST_STARTS,
+    LoadTestQuotaExceededError,
     TEST_RUN_INSERT_COLUMNS,
     TEST_RUN_JSONB_COLUMNS,
     clamp_ram_limit,
@@ -60,9 +66,9 @@ SUMMARY_RUN_COLUMNS = (
     "target_vus, peak_vus, duration_sec, elapsed_sec, peak_rps, avg_rps, "
     "p95_ms, error_pct, total_requests, status_2xx, status_429, status_5xx, "
     "status_other, timeout_count, network_error_count, p95_ceiling_ms, "
-    "max_error_pct, effective_p95_ceiling_ms, metrics_scope, verdict, "
-    "status_label, knee_vus, knee_rps, knee_p95_ms, bottleneck_summary, "
-    "capacity_reason, capacity_checked, created_at"
+    "max_error_pct, effective_p95_ceiling_ms, p95_warn_only, p95_sla_exceeded, "
+    "metrics_scope, verdict, status_label, knee_vus, knee_rps, knee_p95_ms, "
+    "bottleneck_summary, capacity_reason, capacity_checked, created_at"
 )
 
 _OWNED_REVOKED_GUARDS_QUERY = """
@@ -110,6 +116,18 @@ def _history_page(rows: list[Any], limit: int) -> dict[str, Any]:
     return {"runs": page, "next_cursor": cursor}
 
 
+def _dashboard_runs_query(parameter: str) -> str:
+    select = f"SELECT {SUMMARY_RUN_COLUMNS} FROM test_runs WHERE user_id = {parameter} AND deleted_at IS NULL"
+    order = "ORDER BY created_at DESC, run_id DESC LIMIT 1"
+    return f"""
+        WITH latest AS ({select} {order}),
+             passing AS ({select} AND verdict = 'PASSED' {order})
+        SELECT 'latest' AS slot, latest.* FROM latest
+        UNION ALL
+        SELECT 'passing' AS slot, passing.* FROM passing
+    """
+
+
 def _require_local_sqlite_allowed() -> Path:
     if settings.is_production:
         raise RuntimeError("SQLite persistence is strictly prohibited when PUSHER_MODE=production.")
@@ -141,6 +159,7 @@ def init_local_sqlite_tables() -> None:
                     user_key TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL UNIQUE,
                     email TEXT NOT NULL,
+                    contact_email TEXT NOT NULL DEFAULT '',
                     full_name TEXT NOT NULL DEFAULT '',
                     username TEXT NOT NULL DEFAULT '',
                     role_title TEXT NOT NULL DEFAULT '',
@@ -213,6 +232,8 @@ def init_local_sqlite_tables() -> None:
                     p95_ceiling_ms REAL NOT NULL DEFAULT 1500.0,
                     request_timeout_sec REAL NOT NULL DEFAULT 5.0 CHECK (request_timeout_sec >= 2.0 AND request_timeout_sec <= 10.0),
                     cache_bust INTEGER NOT NULL DEFAULT 1,
+                    browser_simulation INTEGER NOT NULL DEFAULT 0,
+                    p95_warn_only INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS journey_configs (
@@ -268,6 +289,9 @@ def init_local_sqlite_tables() -> None:
                     ram_limit_mb INTEGER DEFAULT NULL,
                     request_timeout_sec REAL DEFAULT NULL,
                     cache_bust INTEGER DEFAULT NULL,
+                    browser_simulation INTEGER DEFAULT NULL,
+                    p95_warn_only INTEGER DEFAULT NULL,
+                    p95_sla_exceeded INTEGER DEFAULT NULL,
                     use_journey INTEGER DEFAULT NULL,
                     is_sandbox INTEGER DEFAULT NULL,
                     bytes_discarded_mb REAL NOT NULL,
@@ -326,6 +350,36 @@ def init_local_sqlite_tables() -> None:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(active_target_state);")}
             if "last_revoked_guard_id" not in columns:
                 conn.execute("ALTER TABLE active_target_state ADD COLUMN last_revoked_guard_id TEXT;")
+            profile_columns = {row["name"] for row in conn.execute("PRAGMA table_info(user_profiles);")}
+            if "contact_email" not in profile_columns:
+                conn.execute("ALTER TABLE user_profiles ADD COLUMN contact_email TEXT NOT NULL DEFAULT '';")
+            traffic_columns = {row["name"] for row in conn.execute("PRAGMA table_info(traffic_config);")}
+            if "browser_simulation" not in traffic_columns:
+                conn.execute("ALTER TABLE traffic_config ADD COLUMN browser_simulation INTEGER NOT NULL DEFAULT 0;")
+            if "p95_warn_only" not in traffic_columns:
+                conn.execute("ALTER TABLE traffic_config ADD COLUMN p95_warn_only INTEGER NOT NULL DEFAULT 1;")
+            run_columns = {row["name"] for row in conn.execute("PRAGMA table_info(test_runs);")}
+            if "browser_simulation" not in run_columns:
+                conn.execute("ALTER TABLE test_runs ADD COLUMN browser_simulation INTEGER DEFAULT NULL;")
+            if "p95_warn_only" not in run_columns:
+                conn.execute("ALTER TABLE test_runs ADD COLUMN p95_warn_only INTEGER DEFAULT NULL;")
+            if "p95_sla_exceeded" not in run_columns:
+                conn.execute("ALTER TABLE test_runs ADD COLUMN p95_sla_exceeded INTEGER DEFAULT NULL;")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'load_test_starts';").fetchone() is None:
+                conn.execute("""
+                    CREATE TABLE load_test_starts (
+                        run_id TEXT PRIMARY KEY NOT NULL,
+                        user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+                        started_at REAL NOT NULL
+                    );
+                """)
+                conn.execute("CREATE INDEX idx_load_test_starts_user_at ON load_test_starts(user_id, started_at DESC);")
+                conn.execute("""
+                    INSERT INTO load_test_starts (run_id, user_id, started_at)
+                    SELECT run_id, user_id, COALESCE(CAST(strftime('%s', started_at) AS REAL), created_at)
+                    FROM test_runs
+                    WHERE COALESCE(CAST(strftime('%s', started_at) AS REAL), created_at) > ?;
+                """, (time.time() - LOAD_TEST_WINDOW_SECONDS,))
     finally:
         conn.close()
 
@@ -340,6 +394,36 @@ def _ensure_sqlite_profile(conn: sqlite3.Connection, user_id: str, email: str = 
         """,
         (user_id, user_id, email or "operator@pusher.local", now_iso, now_iso),
     )
+
+
+def db_reserve_load_start(user_id: str, run_id: str, guard_id: str) -> bool:
+    """Serialize load-test admissions across processes sharing the PC database."""
+    conn = get_sqlite_connection()
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()
+            if conn.execute("SELECT 1 FROM operator_deletions WHERE owner_digest = ?;", (digest,)).fetchone():
+                return False
+            if conn.execute("SELECT 1 FROM revoked_guard_ids WHERE guard_id = ?;", (guard_id,)).fetchone():
+                return False
+            now = time.time()
+            cutoff = now - LOAD_TEST_WINDOW_SECONDS
+            starts = conn.execute("""
+                SELECT started_at FROM load_test_starts
+                WHERE user_id = ? AND started_at > ? ORDER BY started_at DESC LIMIT ?;
+            """, (user_id, cutoff, MAX_LOAD_TEST_STARTS)).fetchall()
+            if len(starts) == MAX_LOAD_TEST_STARTS:
+                raise LoadTestQuotaExceededError(starts[-1]["started_at"] + LOAD_TEST_WINDOW_SECONDS, now)
+            _ensure_sqlite_profile(conn, user_id)
+            conn.execute("DELETE FROM load_test_starts WHERE user_id = ? AND started_at <= ?;", (user_id, cutoff))
+            conn.execute(
+                "INSERT INTO load_test_starts (run_id, user_id, started_at) VALUES (?, ?, ?);",
+                (run_id, user_id, now),
+            )
+            return True
+    finally:
+        conn.close()
 
 
 class PostgresRepository:
@@ -359,6 +443,35 @@ class PostgresRepository:
             email or "operator@pusher.local",
         )
 
+    async def record_load_start(self, conn: Any, user_id: str, run_id: str) -> None:
+        """Record a start inside a transaction that already holds the account lock."""
+        now = await conn.fetchval("SELECT EXTRACT(EPOCH FROM CLOCK_TIMESTAMP())::double precision;")
+        cutoff = now - LOAD_TEST_WINDOW_SECONDS
+        starts = await conn.fetch("""
+            SELECT started_at FROM load_test_starts
+            WHERE user_id = $1 AND started_at > $2 ORDER BY started_at DESC LIMIT $3;
+        """, user_id, cutoff, MAX_LOAD_TEST_STARTS)
+        if len(starts) == MAX_LOAD_TEST_STARTS:
+            raise LoadTestQuotaExceededError(starts[-1]["started_at"] + LOAD_TEST_WINDOW_SECONDS, now)
+        await self._ensure_profile(conn, user_id)
+        await conn.execute("DELETE FROM load_test_starts WHERE user_id = $1 AND started_at <= $2;", user_id, cutoff)
+        await conn.execute(
+            "INSERT INTO load_test_starts (run_id, user_id, started_at) VALUES ($1, $2, $3);",
+            run_id, user_id, now,
+        )
+
+    async def reserve_load_start(self, user_id: str, run_id: str, guard_id: str) -> bool:
+        digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 530147));", digest)
+                if await conn.fetchval("SELECT 1 FROM operator_deletions WHERE owner_digest = $1;", digest):
+                    return False
+                if await conn.fetchval("SELECT 1 FROM revoked_guard_ids WHERE guard_id = $1;", guard_id):
+                    return False
+                await self.record_load_start(conn, user_id, run_id)
+                return True
+
     async def get_profile(self, user_key: str) -> dict[str, Any] | None:
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -374,10 +487,11 @@ class PostgresRepository:
                 """
                 INSERT INTO user_profiles (
                     user_key, user_id, email, full_name, username, role_title, organization,
-                    github_username, avatar_url, bio_notes, default_ram_ceiling_mb, created_at, updated_at, deleted_at
-                ) VALUES ($1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW(), NULL)
+                    github_username, avatar_url, bio_notes, default_ram_ceiling_mb, created_at, updated_at, deleted_at, contact_email
+                ) VALUES ($1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW(), NULL, COALESCE($11, ''))
                 ON CONFLICT (user_key) DO UPDATE SET
                     email = EXCLUDED.email,
+                    contact_email = COALESCE($11, user_profiles.contact_email),
                     full_name = EXCLUDED.full_name,
                     username = EXCLUDED.username,
                     role_title = EXCLUDED.role_title,
@@ -400,21 +514,9 @@ class PostgresRepository:
                 data.get("avatar_url", ""),
                 data.get("bio_notes", ""),
                 ram_limit,
+                data.get("contact_email"),
             )
             return normalize_profile_row(dict(row)) or {}
-
-    async def soft_delete_profile(self, user_id: str) -> bool:
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
-                res = await conn.execute(
-                    "UPDATE user_profiles SET deleted_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND deleted_at IS NULL;",
-                    user_id,
-                )
-                await conn.execute(
-                    "UPDATE test_runs SET deleted_at = NOW() WHERE user_id = $1 AND deleted_at IS NULL;",
-                    user_id,
-                )
-                return res.endswith("1")
 
     async def operator_deletion(self, owner_digest: str) -> bool | None:
         async with self.pool.acquire() as conn:
@@ -423,9 +525,11 @@ class PostgresRepository:
     async def set_operator_deletion(self, owner_digest: str, *, pending: bool) -> None:
         async with self.pool.acquire() as conn:
             if pending:
-                await conn.execute(
-                    "INSERT INTO operator_deletions (owner_digest) VALUES ($1) ON CONFLICT DO NOTHING;", owner_digest,
-                )
+                async with conn.transaction():
+                    await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 530147));", owner_digest)
+                    await conn.execute(
+                        "INSERT INTO operator_deletions (owner_digest) VALUES ($1) ON CONFLICT DO NOTHING;", owner_digest,
+                    )
             else:
                 await conn.execute(
                     "DELETE FROM operator_deletions WHERE owner_digest = $1 AND NOT completed;", owner_digest,
@@ -452,7 +556,13 @@ class PostgresRepository:
             )
             return normalize_active_target_row(dict(row) if row else None)
 
-    async def save_sandbox_target(self, state: dict[str, Any], user_id: str) -> bool:
+    async def save_active_target(
+        self,
+        state: dict[str, Any],
+        user_id: str,
+        *,
+        sandbox_only: bool = False,
+    ) -> bool:
         url = state.get("target_url") or ""
         requires_query = bool(state.get("requires_target_query") or url.split("#", 1)[0].partition("?")[2])
         async with self.pool.acquire() as conn:
@@ -468,6 +578,7 @@ class PostgresRepository:
                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
                     ON CONFLICT (user_id) DO UPDATE SET
                         target_url = EXCLUDED.target_url,
+                        project_name = EXCLUDED.project_name,
                         requires_target_query = EXCLUDED.requires_target_query,
                         is_sandbox = EXCLUDED.is_sandbox,
                         guard_id = EXCLUDED.guard_id,
@@ -481,8 +592,8 @@ class PostgresRepository:
                         is_verified = EXCLUDED.is_verified,
                         last_burn_reason = EXCLUDED.last_burn_reason,
                         updated_at = NOW()
-                    WHERE active_target_state.guard_id IS NULL OR active_target_state.is_sandbox
-                    RETURNING guard_id;
+                    WHERE NOT $16::boolean OR active_target_state.guard_id IS NULL OR active_target_state.is_sandbox
+                    RETURNING user_id;
                     """,
                     user_id,
                     target_template(url),
@@ -499,8 +610,12 @@ class PostgresRepository:
                     bool(state.get("active_guard_active")),
                     bool(state.get("is_verified")),
                     state.get("last_burn_reason"),
+                    bool(sandbox_only),
                 )
                 return saved is not None
+
+    async def save_sandbox_target(self, state: dict[str, Any], user_id: str) -> bool:
+        return await self.save_active_target(state, user_id, sandbox_only=True)
 
     async def verify_current_guard(self, user_id: str, guard_id: str, url: str, host_hash: str) -> bool:
         async with self.pool.acquire() as conn:
@@ -716,6 +831,14 @@ class PostgresRepository:
             row = await conn.fetchrow("SELECT * FROM revoked_guard_ids WHERE guard_id = $1;", guard_id)
             return dict(row) if row else None
 
+    async def burned_guard_ids(self, guard_ids: set[str]) -> set[str]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT guard_id FROM revoked_guard_ids WHERE guard_id = ANY($1::text[]);",
+                sorted(guard_ids),
+            )
+        return {row["guard_id"] for row in rows}
+
     async def get_traffic_config(self, user_id: str) -> dict[str, Any]:
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow("SELECT * FROM traffic_config WHERE user_id = $1;", user_id)
@@ -738,8 +861,9 @@ class PostgresRepository:
                     """
                     INSERT INTO traffic_config (
                         user_id, mode, ram_limit_mb, virtual_users, duration_sec,
-                        max_error_pct, p95_ceiling_ms, request_timeout_sec, cache_bust, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+                        max_error_pct, p95_ceiling_ms, request_timeout_sec, cache_bust, browser_simulation,
+                        p95_warn_only, updated_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
                     ON CONFLICT (user_id) DO UPDATE SET
                         mode = EXCLUDED.mode,
                         ram_limit_mb = EXCLUDED.ram_limit_mb,
@@ -749,6 +873,8 @@ class PostgresRepository:
                         p95_ceiling_ms = EXCLUDED.p95_ceiling_ms,
                         request_timeout_sec = EXCLUDED.request_timeout_sec,
                         cache_bust = EXCLUDED.cache_bust,
+                        browser_simulation = EXCLUDED.browser_simulation,
+                        p95_warn_only = EXCLUDED.p95_warn_only,
                         updated_at = NOW()
                     RETURNING *;
                     """,
@@ -761,6 +887,8 @@ class PostgresRepository:
                     float(config.get("p95_ceiling_ms", 1500.0)),
                     timeout_sec,
                     bool(config.get("cache_bust", True)),
+                    bool(config.get("browser_simulation", False)),
+                    bool(config.get("p95_warn_only", True)),
                 )
                 return normalize_traffic_config_row(dict(row))
 
@@ -817,6 +945,10 @@ class PostgresRepository:
     async def save_journey_dry_run(self, dry_run_data: list[dict[str, Any]] | None, user_id: str) -> None:
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 530147));", digest)
+                if await conn.fetchval("SELECT 1 FROM operator_deletions WHERE owner_digest = $1;", digest):
+                    return
                 await self._ensure_profile(conn, user_id)
                 await conn.execute(
                     """
@@ -828,7 +960,23 @@ class PostgresRepository:
                     json.dumps(sanitize_dry_run_history(dry_run_data)),
                 )
 
-    async def save_run(self, data: dict[str, Any], owner_id: str) -> dict[str, Any]:
+    async def _require_run_lease(self, conn: Any, owner: str, run: str) -> None:
+        lease = await conn.fetchval("""
+            SELECT run_id FROM load_run_leases
+            WHERE user_id = $1 AND run_id = $2 AND expires_at > CLOCK_TIMESTAMP() FOR UPDATE;
+        """, owner, run)
+        if lease is None:
+            raise ValueError("The run no longer owns its coordination lease.")
+
+    async def save_run(self, data: dict[str, Any], owner_id: str, *, require_lease: bool = False) -> dict[str, Any]:
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                if require_lease:
+                    await self._require_run_lease(conn, owner_id, data["run_id"])
+                await self._ensure_profile(conn, owner_id)
+                return await self._insert_run(conn, data, owner_id)
+
+    async def _insert_run(self, conn: Any, data: dict[str, Any], owner_id: str) -> dict[str, Any]:
         rec = prepare_run_record(data, owner_id)
         cols_sql = ", ".join(TEST_RUN_INSERT_COLUMNS)
         placeholders_sql = ", ".join(
@@ -836,17 +984,17 @@ class PostgresRepository:
             for idx, col in enumerate(TEST_RUN_INSERT_COLUMNS, start=1)
         )
         values = test_run_insert_values(rec, sqlite_mode=False)
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
-                await self._ensure_profile(conn, owner_id)
-                await conn.execute(
-                    f"INSERT INTO test_runs ({cols_sql}) VALUES ({placeholders_sql}) ON CONFLICT (run_id) DO NOTHING;",
-                    *values,
-                )
-        existing = await self.get_run(rec["run_id"], owner_id)
+        await conn.execute(
+            f"INSERT INTO test_runs ({cols_sql}) VALUES ({placeholders_sql}) ON CONFLICT (run_id) DO NOTHING;",
+            *values,
+        )
+        existing = await conn.fetchrow(
+            "SELECT * FROM test_runs WHERE run_id = $1 AND user_id = $2 AND deleted_at IS NULL;",
+            rec["run_id"], owner_id,
+        )
         if existing is None:
             raise ValueError("A different operator already owns this run ID.")
-        return existing
+        return dict(existing)
 
     async def get_run(self, run_id: str, owner_id: str) -> dict[str, Any] | None:
         async with self.pool.acquire() as conn:
@@ -881,6 +1029,11 @@ class PostgresRepository:
             rows = await conn.fetch(sql, *params)
         return _history_page(rows, limit)
 
+    async def dashboard_runs(self, owner_id: str) -> dict[str, dict[str, Any]]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(_dashboard_runs_query("$1"), owner_id)
+        return {row["slot"]: dict(row) for row in rows}
+
     async def soft_delete_runs(self, owner_id: str) -> int:
         async with self.pool.acquire() as conn:
             res = await conn.execute(
@@ -896,21 +1049,105 @@ class PostgresRepository:
         user_id: str | None,
         payload: dict[str, Any],
         error_message: str,
+        *,
+        require_lease: bool = False,
     ) -> int:
+        sanitized = _sanitize_dlq_payload(payload)
         async with self.pool.acquire() as conn:
-            row_id = await conn.fetchval(
-                """
-                INSERT INTO failed_persistence_dlq (entity_type, entity_id, user_id, payload_json, error_message)
-                VALUES ($1, $2, $3, $4::jsonb, $5)
-                RETURNING id;
-                """,
-                entity_type,
-                entity_id,
-                user_id,
-                json.dumps(payload, default=str),
-                error_message[:1000],
+            async with conn.transaction():
+                if require_lease:
+                    await self._require_run_lease(conn, user_id, entity_id)
+                row_id = await conn.fetchval(
+                    """
+                    INSERT INTO failed_persistence_dlq (entity_type, entity_id, user_id, payload_json, error_message)
+                    VALUES ($1, $2, $3, $4::jsonb, $5)
+                    RETURNING id;
+                    """,
+                    entity_type,
+                    entity_id,
+                    user_id,
+                    json.dumps(sanitized, default=str),
+                    error_message[:1000],
+                )
+                return int(row_id)
+
+    async def list_dlq(self, status: str = "pending", limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT id, entity_type, entity_id, status, retry_count, created_at, last_retry_at "
+                "FROM failed_persistence_dlq WHERE status = $1 ORDER BY id ASC LIMIT $2;",
+                status,
+                safe_limit,
             )
-            return int(row_id)
+        return [dict(r) for r in rows]
+
+    async def _retry_dlq_locked(self, conn: Any, row: Any) -> str:
+        try:
+            async with conn.transaction():
+                owner = row["user_id"]
+                payload = decode_json_field(row["payload_json"], {})
+                if row["entity_type"] != "test_run" or not owner or not isinstance(payload, dict):
+                    raise ValueError("Unsupported DLQ entry.")
+                if payload.get("run_id") != row["entity_id"]:
+                    raise ValueError("DLQ record has inconsistent run identifiers.")
+                digest = hashlib.sha256(owner.encode("utf-8")).hexdigest()
+                profile = await conn.fetchval(
+                    """
+                    SELECT user_id FROM user_profiles
+                    WHERE user_id = $1 AND deleted_at IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM operator_deletions WHERE owner_digest = $2)
+                    FOR KEY SHARE NOWAIT;
+                    """, owner, digest,
+                )
+                if profile is None:
+                    raise ValueError("The run owner is unavailable.")
+                await self._insert_run(conn, payload, owner)
+        except asyncpg.LockNotAvailableError:
+            return "busy"
+        except Exception as exc:
+            status = await conn.fetchval(
+                """
+                UPDATE failed_persistence_dlq SET retry_count = retry_count + 1,
+                    last_retry_at = NOW(), error_message = $2,
+                    status = CASE WHEN retry_count + 1 >= 5 THEN 'dead' ELSE 'pending' END
+                WHERE id = $1 RETURNING status;
+                """, row["id"], type(exc).__name__,
+            )
+            return status or "pending"
+        await conn.execute(
+            "UPDATE failed_persistence_dlq SET status = 'replayed', retry_count = retry_count + 1, last_retry_at = NOW() WHERE id = $1;",
+            row["id"],
+        )
+        return "replayed"
+
+    async def retry_dlq(self, entry_id: int) -> str | None:
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT * FROM failed_persistence_dlq WHERE id = $1 AND status IN ('pending', 'dead') FOR UPDATE SKIP LOCKED;",
+                    entry_id,
+                )
+                return await self._retry_dlq_locked(conn, row) if row else None
+
+    async def replay(self, *, limit: int = 50, entity_id: str | None = None) -> dict[str, int]:
+        safe_limit = max(1, min(int(limit), 100))
+        replayed, failed = 0, 0
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                rows = await conn.fetch(
+                    """
+                    SELECT * FROM failed_persistence_dlq
+                    WHERE status = 'pending' AND ($1::text IS NULL OR entity_id = $1)
+                      AND (last_retry_at IS NULL OR last_retry_at <= NOW() - INTERVAL '1 minute')
+                    ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED;
+                    """, entity_id, safe_limit,
+                )
+                for row in rows:
+                    outcome = await self._retry_dlq_locked(conn, row)
+                    replayed += outcome == "replayed"
+                    failed += outcome in {"pending", "dead"}
+        return {"replayed": replayed, "failed": failed}
 
 
 # ---------------------------------------------------------------------------
@@ -939,10 +1176,11 @@ def db_save_profile(user_key: str, data: dict[str, Any]) -> dict[str, Any]:
                 """
                 INSERT INTO user_profiles (
                     user_key, user_id, email, full_name, username, role_title, organization,
-                    github_username, avatar_url, bio_notes, default_ram_ceiling_mb, created_at, updated_at, deleted_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    github_username, avatar_url, bio_notes, default_ram_ceiling_mb, created_at, updated_at, deleted_at, contact_email
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, COALESCE(?14, ''))
                 ON CONFLICT(user_key) DO UPDATE SET
                     email = excluded.email,
+                    contact_email = COALESCE(?14, user_profiles.contact_email),
                     full_name = excluded.full_name,
                     username = excluded.username,
                     role_title = excluded.role_title,
@@ -968,27 +1206,10 @@ def db_save_profile(user_key: str, data: dict[str, Any]) -> dict[str, Any]:
                     ram_limit,
                     now_iso,
                     now_iso,
+                    data.get("contact_email"),
                 ),
             )
         return db_get_profile(user_key) or {}
-    finally:
-        conn.close()
-
-
-def db_soft_delete_profile(user_id: str) -> bool:
-    now_iso = utc_now_iso()
-    conn = get_sqlite_connection()
-    try:
-        with conn:
-            cur = conn.execute(
-                "UPDATE user_profiles SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL;",
-                (now_iso, now_iso, user_id),
-            )
-            conn.execute(
-                "UPDATE test_runs SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL;",
-                (now_iso, user_id),
-            )
-            return cur.rowcount > 0
     finally:
         conn.close()
 
@@ -1352,8 +1573,9 @@ def db_save_traffic_config(config: dict[str, Any], user_id: str) -> dict[str, An
                 """
                 INSERT INTO traffic_config (
                     user_id, mode, ram_limit_mb, virtual_users, duration_sec,
-                    max_error_pct, p95_ceiling_ms, request_timeout_sec, cache_bust, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_error_pct, p95_ceiling_ms, request_timeout_sec, cache_bust, browser_simulation,
+                    p95_warn_only, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     mode = excluded.mode,
                     ram_limit_mb = excluded.ram_limit_mb,
@@ -1363,6 +1585,8 @@ def db_save_traffic_config(config: dict[str, Any], user_id: str) -> dict[str, An
                     p95_ceiling_ms = excluded.p95_ceiling_ms,
                     request_timeout_sec = excluded.request_timeout_sec,
                     cache_bust = excluded.cache_bust,
+                    browser_simulation = excluded.browser_simulation,
+                    p95_warn_only = excluded.p95_warn_only,
                     updated_at = excluded.updated_at;
                 """,
                 (
@@ -1375,6 +1599,8 @@ def db_save_traffic_config(config: dict[str, Any], user_id: str) -> dict[str, An
                     float(config.get("p95_ceiling_ms", 1500.0)),
                     timeout_sec,
                     1 if config.get("cache_bust", True) else 0,
+                    1 if config.get("browser_simulation", False) else 0,
+                    1 if config.get("p95_warn_only", True) else 0,
                     now_iso,
                 ),
             )
@@ -1524,6 +1750,15 @@ def db_list_runs_page(
     return _history_page(rows, limit)
 
 
+def db_dashboard_runs(owner_id: str) -> dict[str, dict[str, Any]]:
+    conn = get_sqlite_connection()
+    try:
+        rows = conn.execute(_dashboard_runs_query("?1"), (owner_id,))
+        return {row["slot"]: dict(row) for row in rows}
+    finally:
+        conn.close()
+
+
 def db_soft_delete_runs(owner_id: str) -> int:
     now_iso = utc_now_iso()
     conn = get_sqlite_connection()
@@ -1538,6 +1773,30 @@ def db_soft_delete_runs(owner_id: str) -> int:
         conn.close()
 
 
+def _sanitize_dlq_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Strip sensitive query strings from persisted DLQ payloads before storage."""
+    cleaned = dict(payload or {})
+    if cleaned.get("target_url"):
+        cleaned["target_url"] = target_template(cleaned["target_url"])
+    for list_key in ("step_metrics", "failure_breakdown"):
+        items = cleaned.get(list_key)
+        if isinstance(items, list):
+            sanitized_items = []
+            for item in items:
+                if isinstance(item, dict) and item.get("path"):
+                    path_val = str(item["path"])
+                    sanitized_path = (
+                        target_template(path_val)
+                        if "://" in path_val
+                        else path_val.split("#", 1)[0].split("?", 1)[0]
+                    )
+                    sanitized_items.append({**item, "path": sanitized_path})
+                else:
+                    sanitized_items.append(item)
+            cleaned[list_key] = sanitized_items
+    return cleaned
+
+
 def db_record_dlq(
     entity_type: str,
     entity_id: str,
@@ -1545,6 +1804,7 @@ def db_record_dlq(
     payload: dict[str, Any],
     error_message: str,
 ) -> int:
+    sanitized = _sanitize_dlq_payload(payload)
     now_iso = utc_now_iso()
     conn = get_sqlite_connection()
     try:
@@ -1554,7 +1814,7 @@ def db_record_dlq(
                 INSERT INTO failed_persistence_dlq (entity_type, entity_id, user_id, payload_json, error_message, created_at)
                 VALUES (?, ?, ?, ?, ?, ?);
                 """,
-                (entity_type, entity_id, user_id, encode_json_field(payload, "{}"), error_message[:1000], now_iso),
+                (entity_type, entity_id, user_id, encode_json_field(sanitized, "{}"), error_message[:1000], now_iso),
             )
             return int(cur.lastrowid)
     finally:
@@ -1573,6 +1833,86 @@ def db_list_dlq(status: str = "pending") -> list[dict[str, Any]]:
         conn.close()
 
 
+def db_replay_dlq(limit: int = 50, entity_id: str | None = None) -> dict[str, int]:
+    """Replay pending local_dev SQLite DLQ items idempotently and mark exhausted rows dead after 5 tries."""
+    safe_limit = max(1, min(int(limit), 500))
+    conn = get_sqlite_connection()
+    try:
+        if entity_id:
+            rows = conn.execute(
+                "SELECT * FROM failed_persistence_dlq WHERE status = 'pending' AND entity_id = ? ORDER BY id ASC LIMIT ?;",
+                (entity_id, safe_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM failed_persistence_dlq WHERE status = 'pending' ORDER BY id ASC LIMIT ?;",
+                (safe_limit,),
+            ).fetchall()
+    finally:
+        conn.close()
+
+    replayed = 0
+    failed = 0
+    for raw_row in rows:
+        row = dict(raw_row)
+        dlq_id = int(row["id"])
+        entity_type = row.get("entity_type")
+        owner_id = row.get("user_id")
+        try:
+            payload = decode_json_field(row.get("payload_json"), {})
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid DLQ payload JSON.")
+            if entity_type == "test_run" and owner_id:
+                db_save_run(payload, str(owner_id))
+            else:
+                raise ValueError(f"Unsupported DLQ entry: {entity_type}")
+        except Exception as exc:
+            now_iso = utc_now_iso()
+            err_msg = str(exc)[:1000]
+            conn = get_sqlite_connection()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        UPDATE failed_persistence_dlq
+                        SET retry_count = retry_count + 1,
+                            last_retry_at = ?,
+                            error_message = ?,
+                            status = CASE WHEN retry_count + 1 >= 5 THEN 'dead' ELSE 'pending' END
+                        WHERE id = ?;
+                        """,
+                        (now_iso, err_msg, dlq_id),
+                    )
+            finally:
+                conn.close()
+            failed += 1
+            continue
+        now_iso = utc_now_iso()
+        conn = get_sqlite_connection()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE failed_persistence_dlq SET status = 'replayed', retry_count = retry_count + 1, last_retry_at = ? WHERE id = ?;",
+                    (now_iso, dlq_id),
+                )
+        finally:
+            conn.close()
+        replayed += 1
+    return {"replayed": replayed, "failed": failed}
+
+
 def get_postgres_repository() -> PostgresRepository | None:
     pool = get_pg_pool()
     return PostgresRepository(pool) if pool is not None else None
+
+
+async def replay_pending_dlq(*, limit: int = 50, entity_id: str | None = None) -> dict[str, int]:
+    """Drain pending DLQ rows via PostgresRepository or local_dev SQLite fallback."""
+    repo = get_postgres_repository()
+    if repo is not None:
+        if not hasattr(repo, "replay"):
+            return {"replayed": 0, "failed": 0}
+        return await repo.replay(limit=limit, entity_id=entity_id)
+    from backend.core.db_async import run_db_write
+
+    return await run_db_write(db_replay_dlq, limit=limit, entity_id=entity_id)

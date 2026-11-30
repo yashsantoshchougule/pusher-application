@@ -30,6 +30,7 @@ from backend.core.database import (
     get_postgres_repository,
 )
 from backend.core.db_async import run_db_read, run_db_write
+from backend.core.db_shared import LoadTestQuotaExceededError
 from backend.core.journey_service import JourneyStepModel, JourneyStore, merge_transient_step_inputs
 from backend.core.load_engine import (
     WS_QUEUE_MAXSIZE,
@@ -67,6 +68,8 @@ class TrafficConfigRequest(BaseModel):
     p95_ceiling_ms: float = Field(default=1500.0, ge=50.0, le=60_000.0)
     request_timeout_sec: float = Field(default=5.0, ge=2.0, le=10.0)
     cache_bust: bool = True
+    browser_simulation: bool = False
+    p95_warn_only: bool = True
 
 
 class LoadStartRequest(BaseModel):
@@ -82,6 +85,8 @@ class LoadStartRequest(BaseModel):
     p95_ceiling_ms: float = Field(default=1500.0, ge=50.0, le=60_000.0)
     request_timeout_sec: float = Field(default=5.0, ge=2.0, le=10.0)
     cache_bust: bool = True
+    browser_simulation: bool = False
+    p95_warn_only: bool = True
     use_journey: bool = False
     steps: list[JourneyStepModel] | None = Field(default=None, max_length=10)
     runtime_inputs: dict[str, dict[str, Any]] | None = None
@@ -90,24 +95,29 @@ class LoadStartRequest(BaseModel):
 
 def _is_allowed_ws_origin(origin_header: str | None) -> bool:
     if not origin_header:
-        return not settings.is_production and settings.pusher_mode == "local_dev"
+        return not settings.is_production and settings.pusher_mode in {"local_dev", "local_app"}
     return origin_header in settings.allowed_origins
 
 
 def _enrich_traffic_config(cfg: dict[str, Any], capacity: dict[str, Any]) -> dict[str, Any]:
     ram_limit = int(cfg.get("ram_limit_mb") or 500)
+    browser_mode = bool(cfg.get("browser_simulation", False))
     if not cfg.get("is_staged"):
         ram_limit = min(ram_limit, max(MIN_RAM_FLOOR_MB, capacity["per_tenant_max_ram_mb"]))
         cfg = {**cfg, "ram_limit_mb": ram_limit, "virtual_users": min(
-            cfg["virtual_users"], calculate_max_allowed_vus(ram_limit), capacity["per_tenant_max_vus"],
+            cfg["virtual_users"],
+            calculate_max_allowed_vus(ram_limit, browser_simulation=browser_mode),
+            capacity["per_tenant_max_vus"],
         )}
     return {
         **cfg,
         "mode": normalize_traffic_mode(cfg.get("mode")),
         "cache_bust": bool(cfg.get("cache_bust", True)),
+        "browser_simulation": browser_mode,
+        "p95_warn_only": bool(cfg.get("p95_warn_only", True)),
         "effective_max_error_pct": min(float(cfg.get("max_error_pct", 5.0)), MAX_ERROR_PCT_CAP),
         "effective_p95_ceiling_ms": min(float(cfg.get("p95_ceiling_ms", 1500.0)), float(MAX_P95_CEILING_MS)),
-        "ram_vu_cap": calculate_max_allowed_vus(ram_limit),
+        "ram_vu_cap": calculate_max_allowed_vus(ram_limit, browser_simulation=browser_mode),
         "capacity": capacity,
     }
 
@@ -136,6 +146,8 @@ async def save_traffic_config(req: TrafficConfigRequest, actor=Depends(require_o
         "p95_ceiling_ms": req.p95_ceiling_ms,
         "request_timeout_sec": req.request_timeout_sec,
         "cache_bust": req.cache_bust,
+        "browser_simulation": req.browser_simulation,
+        "p95_warn_only": req.p95_warn_only,
     }
     repo = get_postgres_repository()
     if repo is None:
@@ -153,7 +165,7 @@ async def start_load_test(
     x_device_id: str | None = Header(None, alias="X-Pusher-Device-ID"),
 ) -> dict[str, Any]:
     """Verify active Guard, reserve dual VU + RAM quotas, and launch LoadEngine."""
-    if req.is_sandbox and (settings.is_production or settings.pusher_mode != "local_dev"):
+    if req.is_sandbox and settings.is_production:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Sandbox mode is disabled in production.",
@@ -208,6 +220,8 @@ async def start_load_test(
         p95_ceiling_ms=req.p95_ceiling_ms,
         request_timeout_sec=req.request_timeout_sec,
         cache_bust=req.cache_bust,
+        browser_simulation=req.browser_simulation,
+        p95_warn_only=req.p95_warn_only,
         use_journey=req.use_journey,
         journey_steps=journey_steps_payload,
         use_multiprocess=req.use_multiprocess,
@@ -224,6 +238,12 @@ async def start_load_test(
             target_vus=req.virtual_users,
             ram_limit_mb=req.ram_limit_mb,
         )
+    except LoadTestQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"detail": str(exc), "retry_at": exc.retry_at, "code": "load_test_quota_exceeded"},
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
     except TenantQuotaExceededError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     except HostCapacityExceededError as exc:
@@ -245,7 +265,7 @@ async def stop_load_test(actor=Depends(require_operator)) -> dict[str, Any]:
 
 
 @router.get("/api/load/status")
-async def get_load_status(actor=Depends(require_operator)) -> dict[str, Any]:
+async def get_load_status(include_timeline: bool = False, actor=Depends(require_operator)) -> dict[str, Any]:
     """Return owner-isolated live load engine telemetry and host capacity state."""
     engine = run_manager.get_owner_run(actor.user_id)
     if engine is not None:
@@ -253,15 +273,19 @@ async def get_load_status(actor=Depends(require_operator)) -> dict[str, Any]:
     capacity = await run_manager.capacity_snapshot()
     return {
         "active": engine is not None and engine.status in ("RUNNING", "STOPPING"),
-        "telemetry": engine.snapshot() if engine is not None else run_manager.recent_telemetry(actor.user_id),
+        "telemetry": (
+            engine.snapshot(include_timeline=include_timeline)
+            if engine is not None
+            else run_manager.recent_telemetry(actor.user_id, include_timeline=include_timeline)
+        ),
         "capacity": capacity,
     }
 
 
 @router.post("/api/load/simulate-spike")
 async def simulate_load_spike(actor=Depends(require_operator)) -> dict[str, Any]:
-    """Trigger simulated stress spike during local_dev sandbox validation."""
-    if settings.is_production or settings.pusher_mode != "local_dev":
+    """Trigger simulated stress spike during local sandbox validation."""
+    if settings.is_production:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sandbox spike simulation is disabled in production.")
     engine = run_manager.get_owner_run(actor.user_id)
     if engine is None or engine.status != "RUNNING":
@@ -274,8 +298,8 @@ async def simulate_load_spike(actor=Depends(require_operator)) -> dict[str, Any]
 
 @router.api_route("/api/sandbox/target", methods=["GET", "POST", "HEAD"])
 async def sandbox_target_endpoint(request: Request) -> Response:
-    """Built-in local_dev sandbox target simulating realistic application responses (disabled in production)."""
-    if settings.is_production or settings.pusher_mode != "local_dev":
+    """Built-in local sandbox target simulating realistic application responses (disabled in production)."""
+    if settings.is_production:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sandbox disabled in production.")
     accept = request.headers.get("accept", "")
     headers = {"X-Pusher-Project": "Pusher Sandbox", "Cache-Control": "no-store"}
@@ -327,7 +351,7 @@ async def load_telemetry_websocket(websocket: WebSocket) -> None:
         engine = run_manager.get_owner_run(actor.user_id)
         if engine is not None:
             engine.note_client_attached()
-        snapshot = engine.snapshot() if engine is not None else run_manager.recent_telemetry(actor.user_id)
+        snapshot = engine.snapshot(include_timeline=True) if engine is not None else run_manager.recent_telemetry(actor.user_id)
         await send(snapshot or {"type": "idle", "status": "IDLE"})
 
         while True:

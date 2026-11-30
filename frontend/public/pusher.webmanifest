@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "Pusher Operator Console",
-  "short_name": "Pusher",
+  "name": "RampPilot Operator Console",
+  "short_name": "RampPilot",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

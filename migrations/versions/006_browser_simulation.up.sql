@@ -1,0 +1,2 @@
+ALTER TABLE traffic_config ADD COLUMN browser_simulation BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE test_runs ADD COLUMN browser_simulation BOOLEAN DEFAULT NULL;

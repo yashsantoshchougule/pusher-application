@@ -310,6 +310,7 @@ async def execute_dry_run(
     """Execute one deterministic 1-VU journey dry-run without logging or persisting secrets."""
     validated = validate_journey_steps(steps)
     compiled = [compile_journey_step(s, index=idx) for idx, s in enumerate(validated, start=1)]
+    started = time.monotonic()
     control = DryRunControl(owner_id=owner_id, guard_id=guard_id, guard_expires_at=guard_expires_at)
     register_dry_run(control)
 
@@ -394,6 +395,7 @@ async def execute_dry_run(
     return {
         "passed": all_passed and len(results) == len(compiled),
         "aborted_reason": control.reason,
+        "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
         "steps": results,
     }
 

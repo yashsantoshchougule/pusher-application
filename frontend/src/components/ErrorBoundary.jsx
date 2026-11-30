@@ -1,10 +1,16 @@
 import { Component } from 'react';
+import { operatorRequest } from '../lib/operatorApi.js';
 
 export default class ErrorBoundary extends Component {
   state = { failed: false };
 
   static getDerivedStateFromError() {
     return { failed: true };
+  }
+
+  componentDidCatch() {
+    const { view } = this.props;
+    if (view) void operatorRequest('/api/system/frontend-failure', { method: 'POST', body: { view } }).catch(() => {});
   }
 
   render() {

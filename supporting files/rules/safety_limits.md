@@ -22,7 +22,7 @@ Every response stream, timeout, and network drop feeds the live safety monitor:
 ### Brake 3: Latency & Timeout Collapse Breaker
 * **Request Timeout Deadline**: Bounded `2.0s`–`10.0s` (default `5.0s`).
 * **Trip Conditions (after `>= 20` completed responses)**:
-  - Rolling `p95` latency exceeds `min(user_p95_ceiling_ms, 8000 ms)` across the monitoring window, **OR**
+  - Rolling `p95` latency stays above `min(user_p95_ceiling_ms, 8000 ms)` continuously for **3.0s** when a strict break ceiling (`1,000`–`8,000 ms`) is selected (or notes and marks high latency red without aborting in default **`Note only`** mode), **OR**
   - More than **30%** of requests time out.
 
 ---

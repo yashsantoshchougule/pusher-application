@@ -10,7 +10,7 @@ Protects operator infrastructure, IP reputation, and host stability by detecting
 2. **Brake 2 — WAF & Rate-Limit Breaker**:
    - Trips on **3 `HTTP 429` responses inside 3 seconds** or `HTTP 403` carrying recognized firewall headers (`cf-ray`, `cf-chl-bypass`, `x-amzn-errortype`, `x-akamai-transformed`, `x-datadome`) / body signatures within the first `512 B`.
 3. **Brake 3 — Latency & Timeout Collapse Breaker**:
-   - Enforces configurable per-request timeouts (`2.0s–10.0s`, default `5.0s`) and aborts after `>= 20` requests if rolling `p95` exceeds configured ceiling (`max 8,000 ms`) or timeouts exceed `30%`.
+   - Enforces configurable per-request timeouts (`2.0s–10.0s`, default `5.0s`) and aborts after `>= 20` requests if rolling `p95` stays above configured ceiling (`max 8,000 ms`) continuously for `3.0s` (transient spikes that recover reset cleanly) or timeouts exceed `30%`.
 4. **Host Event-Loop Lag Guard & Memory Monitor**:
    - Pauses scaling above `>= 150 ms` loop lag and aborts cleanly if loop starvation exceeds `> 500 ms` for `5s` or live RSS exceeds `ram_limit_mb`.
 5. **15-Second Client Disconnect Guard (`DISCONNECT_GRACE_SECONDS = 15.0`)**:

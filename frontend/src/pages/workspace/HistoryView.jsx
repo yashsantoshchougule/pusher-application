@@ -1,10 +1,13 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { Feedback, Heading, useAction, Verdict } from '../../components/ConsoleUI.jsx';
-import { cloneTrafficFields, formatMetric, TRAFFIC_MODES } from '../../lib/consoleState.js';
+import { cloneTrafficFields, formatMetric, isP95Exceeded, TRAFFIC_MODES } from '../../lib/consoleState.js';
 import { api, downloadReport } from '../../lib/operatorApi.js';
-import ReportDetail from './ReportDetail.jsx';
+import { FailureDiagnosis, RunHealthChart } from './ReportDetail.jsx';
 
-export default function HistoryView({ openReport, setTraffic, setTrafficDraft, setClonedTarget, navigate }) {
+const COLUMNS = ['Compare', 'Run ID', 'Timestamp', 'Target', 'Mode', 'VUs peak / target', 'Elapsed / duration', 'Requests', 'Peak RPS', 'P95', 'Errors', 'Knee', 'Verdict', 'Actions'];
+const localTime = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
+
+export default function HistoryView({ openReport, setTraffic, setTrafficDraft, setClonedTarget, navigate, snapshot }) {
   const [q, setQ] = useState('');
   const [mode, setMode] = useState('');
   const [verdict, setVerdict] = useState('');
@@ -15,7 +18,9 @@ export default function HistoryView({ openReport, setTraffic, setTrafficDraft, s
   const [version, setVersion] = useState(0);
   const [loading, setLoading] = useState(true);
   const [readError, setReadError] = useState('');
+  const [hasHistory, setHasHistory] = useState(false);
   const action = useAction();
+  const newestSavedRun = snapshot?.report_saved ? snapshot.run_id : null;
 
   function history(cursor, signal) {
     const query = new URLSearchParams({ q, mode, verdict });
@@ -31,7 +36,10 @@ export default function HistoryView({ openReport, setTraffic, setTrafficDraft, s
     const timer = setTimeout(async () => {
       try {
         const result = await history(null, request.signal);
-        if (!request.signal.aborted) setPage(result);
+        if (!request.signal.aborted) {
+          setPage(result);
+          if (result.runs.length || !(q || mode || verdict)) setHasHistory(result.runs.length > 0);
+        }
       } catch (error) {
         if (!request.signal.aborted) setReadError(error.message);
       } finally {
@@ -39,7 +47,7 @@ export default function HistoryView({ openReport, setTraffic, setTrafficDraft, s
       }
     }, q ? 330 : 0);
     return () => { clearTimeout(timer); request.abort(); };
-  }, [q, mode, verdict, version]);
+  }, [q, mode, verdict, version, newestSavedRun]);
 
   function toggle(runId) {
     setSelected(current => current.includes(runId)
@@ -69,6 +77,7 @@ export default function HistoryView({ openReport, setTraffic, setTrafficDraft, s
         <button type="button" className="danger" disabled={action.busy} onClick={() => action.run(async () => {
           await api('/api/history', { method: 'DELETE' });
           setExpanded(null);
+          setHasHistory(false);
           setSelected([]);
           setArchive(false);
           setVersion(current => current + 1);
@@ -87,32 +96,30 @@ export default function HistoryView({ openReport, setTraffic, setTrafficDraft, s
         </div>
         <div className="run-result divided-top">
           <span><strong>Compare staged</strong> · {selected.length} / 2 selected</span>
-          <div className="actions"><button type="button" disabled={selected.length !== 2 || action.busy} onClick={compare}>Compare in Reports →</button><button type="button" disabled={!selected.length} onClick={() => setSelected([])}>Clear selection</button><button type="button" disabled={!page.runs.length || action.busy} onClick={() => setArchive(!archive)}>Archive history</button></div>
+          <div className="actions"><button type="button" disabled={selected.length !== 2 || action.busy} onClick={compare}>Compare in Reports →</button><button type="button" disabled={!selected.length} onClick={() => setSelected([])}>Clear selection</button><button type="button" disabled={!hasHistory || action.busy} onClick={() => setArchive(!archive)}>Archive history</button></div>
         </div>
         <Feedback error={readError || action.error} message={action.message} />
       </div>
       <section className="panel section-stack history-results">
-        {loading && <p role="status">Loading history…</p>}
-        {!loading && !readError && !page.runs.length && <p>There are no runs matching these filters.</p>}
-        {page.runs.length > 0 && (
-          <>
             {selected.length === 1 && <p className="muted">Baseline selected. Choose a follow-up run.</p>}
             <div className="table-scroll"><table>
-              <thead><tr>{['Compare', 'Run ID', 'Timestamp', 'Target', 'Mode', 'VUs peak / target', 'Elapsed / duration', 'Requests', 'Peak RPS', 'P95', 'Errors', 'Knee', 'Verdict', 'Actions'].map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
-              <tbody>{page.runs.map(run => (
-                <tr key={run.run_id}>
+              <thead><tr>{COLUMNS.map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
+              <tbody>
+                {!page.runs.length && <tr><td colSpan={COLUMNS.length} className="history-empty"><span role="status">{loading ? 'Loading history…' : readError ? 'Run history unavailable' : q || mode || verdict ? 'No runs match these filters' : 'No recorded runs'}</span></td></tr>}
+                {page.runs.map(run => (
+                <Fragment key={run.run_id}><tr>
                   <td><input type="checkbox" aria-label={`Compare run ${run.run_id}`} checked={selected.includes(run.run_id)} disabled={selected.length === 2 && !selected.includes(run.run_id)} onChange={() => toggle(run.run_id)} /></td>
                   <th scope="row"><button type="button" className="quiet history-id" title={run.run_id} onClick={() => openReport(run.run_id)}>{run.run_id}</button>{run.project_name && <small>{run.project_name}</small>}</th>
-                  <td>{run.created_at ? new Date(run.created_at).toLocaleString() : '—'}</td>
+                  <td>{run.created_at ? <time dateTime={run.created_at} title={new Date(run.created_at).toLocaleString()}>{localTime.format(new Date(run.created_at))}</time> : '—'}</td>
                   <td><span className="history-target mono" title={run.target_url}>{run.target_url || '—'}</span></td>
                   <td>{TRAFFIC_MODES[run.mode] || run.mode}</td>
                   <td>{formatMetric(run.peak_vus)} / {formatMetric(run.target_vus)}</td>
                   <td>{formatMetric(run.elapsed_sec, 's')} / {formatMetric(run.duration_sec, 's')}</td>
                   <td>{formatMetric(run.total_requests)}</td><td>{formatMetric(run.peak_rps)}</td>
-                  <td>{formatMetric(run.p95_ms, ' ms')}</td><td>{formatMetric(run.error_pct, '%')}</td><td>{formatMetric(run.knee_vus)}</td>
+                  <td className={isP95Exceeded(run) ? 'metric-text-danger' : undefined}>{formatMetric(run.p95_ms, ' ms')}</td><td>{formatMetric(run.error_pct, '%')}</td><td>{formatMetric(run.knee_vus)}</td>
                   <td><Verdict value={run.verdict} /></td>
                   <td><div className="actions table-actions">
-                    <button type="button" disabled={action.busy} aria-expanded={expanded?.run_id === run.run_id} onClick={() => showDetails(run.run_id)}>{expanded?.run_id === run.run_id ? 'Hide graph' : 'Graph'}</button>
+                    <button type="button" disabled={action.busy} aria-expanded={expanded?.run_id === run.run_id} aria-controls={expanded?.run_id === run.run_id ? 'history-expanded-run' : undefined} onClick={() => showDetails(run.run_id)}>{expanded?.run_id === run.run_id ? 'Hide graph' : 'Graph'}</button>
                     <button type="button" onClick={() => openReport(run.run_id)}>Report</button>
                     <button type="button" className="primary pdf-action" disabled={action.busy} onClick={() => action.run(() => downloadReport(run.run_id, 'pdf'))}>PDF</button>
                     <button type="button" disabled={action.busy} onClick={() => action.run(async () => {
@@ -127,17 +134,24 @@ export default function HistoryView({ openReport, setTraffic, setTrafficDraft, s
                     })}>Clone</button>
                   </div></td>
                 </tr>
+                {expanded?.run_id === run.run_id && <tr className="history-expanded"><td colSpan={COLUMNS.length}>
+                  <section id="history-expanded-run" className="section-stack" aria-label={`Run details for ${run.run_id}`}>
+                    <div className="run-result">
+                      <h2>{expanded.project_name || 'Run health'}</h2>
+                      <div className="actions"><button type="button" onClick={() => openReport(run.run_id)}>Open full report</button><button type="button" className="primary pdf-action" disabled={action.busy} onClick={() => action.run(() => downloadReport(run.run_id, 'pdf'))}>Download PDF</button></div>
+                    </div>
+                    <RunHealthChart report={expanded} embedded />
+                    <FailureDiagnosis report={expanded} />
+                  </section>
+                </td></tr>}</Fragment>
               ))}</tbody>
             </table></div>
-          </>
-        )}
         {page.next_cursor && <div className="actions"><button type="button" disabled={action.busy} onClick={() => action.run(async () => {
           const cursor = page.next_cursor;
           const next = await history(cursor);
           setPage(current => current.next_cursor === cursor ? { runs: [...current.runs, ...next.runs], next_cursor: next.next_cursor } : current);
         })}>Load more runs</button></div>}
       </section>
-      {expanded && <section aria-label="Run details" className="section-stack"><div className="actions"><button type="button" onClick={() => openReport(expanded.run_id)}>Open full report</button></div><ReportDetail report={expanded} /></section>}
     </>
   );
 }

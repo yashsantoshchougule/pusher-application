@@ -18,6 +18,7 @@ export function watchRun({ request, token, onSnapshot, onConnection, offline }) 
   let retryTimer;
   let inFlight;
   let lastFrameAt = 0;
+  let needsTimeline = true;
 
   function accept(next) {
     const accepted = acceptSnapshot(latest, next);
@@ -34,9 +35,11 @@ export function watchRun({ request, token, onSnapshot, onConnection, offline }) 
     inFlight = controller;
     const timeout = setTimeout(() => controller.abort(), 4000);
     try {
-      const result = await request('/api/load/status', { signal: controller.signal });
+      const path = needsTimeline ? '/api/load/status?include_timeline=true' : '/api/load/status';
+      const result = await request(path, { signal: controller.signal });
       if (!closed) {
         accept(result.telemetry);
+        needsTimeline = !result.telemetry;
         if (!result.telemetry && latest && latest === atRead) {
           latest = null;
           onSnapshot(null);
@@ -44,7 +47,7 @@ export function watchRun({ request, token, onSnapshot, onConnection, offline }) 
         if (Date.now() - lastFrameAt >= 2500) onConnection('Polling');
       }
     } catch {
-      if (!closed && Date.now() - lastFrameAt >= 2500) onConnection('Reconnecting');
+      if (!closed && Date.now() - lastFrameAt >= 2500) onConnection('Unavailable');
     } finally {
       clearTimeout(timeout);
       inFlight = null;
@@ -62,7 +65,12 @@ export function watchRun({ request, token, onSnapshot, onConnection, offline }) 
       if (closed) return;
       if (!offline && !bearer) throw new Error('Session unavailable');
       const { url, protocols } = socketSettings(window.location, bearer);
+      let opened = false;
       const current = socket = new WebSocket(url, protocols);
+      current.onopen = () => {
+        if (closed || current !== socket) return;
+        opened = true;
+      };
       current.onmessage = ({ data }) => {
         if (closed || current !== socket) return;
         try {
@@ -79,13 +87,17 @@ export function watchRun({ request, token, onSnapshot, onConnection, offline }) 
       current.onclose = () => {
         if (closed || current !== socket) return;
         lastFrameAt = 0;
-        onConnection('Polling');
+        needsTimeline = true;
+        onConnection(opened ? 'Polling' : 'Unavailable');
         void refresh();
         retryTimer = setTimeout(connect, 2000);
       };
       current.onerror = () => current.close();
     } catch {
-      if (!closed) retryTimer = setTimeout(connect, 2000);
+      if (!closed) {
+        onConnection('Unavailable');
+        retryTimer = setTimeout(connect, 2000);
+      }
     }
   }
 

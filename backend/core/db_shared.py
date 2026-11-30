@@ -11,6 +11,18 @@ from typing import Any
 
 from backend.core.config import MAX_RAM_BUDGET_MB, MIN_RAM_FLOOR_MB
 
+MAX_LOAD_TEST_STARTS = 5
+LOAD_TEST_WINDOW_SECONDS = 86_400
+
+
+class LoadTestQuotaExceededError(Exception):
+    """The account has reached its rolling load-test start limit."""
+
+    def __init__(self, retry_at: float, now: float) -> None:
+        super().__init__(f"Load test limit reached. Each account can start {MAX_LOAD_TEST_STARTS} load tests per rolling 24 hours.")
+        self.retry_at = math.ceil(retry_at)
+        self.retry_after = max(1, math.ceil(retry_at - now))
+
 
 class GuardQuotaExceededError(Exception):
     """Raised atomically when 3 guard generations are reached within 24 hours."""
@@ -213,6 +225,8 @@ def normalize_traffic_config_row(row: dict[str, Any] | None, default_ram_mb: int
             "p95_ceiling_ms": 1500.0,
             "request_timeout_sec": 5.0,
             "cache_bust": 1,
+            "browser_simulation": 0,
+            "p95_warn_only": 1,
             "is_staged": False,
         }
     return {
@@ -226,6 +240,8 @@ def normalize_traffic_config_row(row: dict[str, Any] | None, default_ram_mb: int
             row.get("request_timeout_sec") if row.get("request_timeout_sec") is not None else 5.0
         ),
         "cache_bust": 1 if bool(row.get("cache_bust", True)) else 0,
+        "browser_simulation": 1 if bool(row.get("browser_simulation", False)) else 0,
+        "p95_warn_only": 1 if bool(row.get("p95_warn_only", True)) else 0,
         "is_staged": True,
     }
 
@@ -237,6 +253,7 @@ def normalize_profile_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
         "user_key": row["user_key"],
         "user_id": row.get("user_id") or row["user_key"],
         "email": row["email"],
+        "contact_email": row.get("contact_email") or "",
         "full_name": row.get("full_name") or "",
         "username": row.get("username") or "",
         "role_title": row.get("role_title") or "",
@@ -301,6 +318,9 @@ def prepare_run_record(data: dict[str, Any], owner_id: str) -> dict[str, Any]:
         "ram_limit_mb": int(data["ram_limit_mb"]) if data.get("ram_limit_mb") is not None else None,
         "request_timeout_sec": float(data["request_timeout_sec"]) if data.get("request_timeout_sec") is not None else None,
         "cache_bust": bool(data["cache_bust"]) if data.get("cache_bust") is not None else None,
+        "browser_simulation": bool(data["browser_simulation"]) if data.get("browser_simulation") is not None else None,
+        "p95_warn_only": bool(data["p95_warn_only"]) if data.get("p95_warn_only") is not None else None,
+        "p95_sla_exceeded": bool(data["p95_sla_exceeded"]) if data.get("p95_sla_exceeded") is not None else None,
         "use_journey": bool(data["use_journey"]) if data.get("use_journey") is not None else None,
         "is_sandbox": bool(data["is_sandbox"]) if data.get("is_sandbox") is not None else None,
         "bytes_discarded_mb": float(data.get("bytes_discarded_mb", 0.0)),
@@ -343,8 +363,8 @@ TEST_RUN_INSERT_COLUMNS: tuple[str, ...] = (
     "p95_ms", "error_pct", "total_requests", "status_2xx", "status_3xx", "status_4xx",
     "status_429", "status_5xx", "status_other", "timeout_count", "network_error_count",
     "failed_requests", "p95_ceiling_ms", "max_error_pct", "effective_p95_ceiling_ms",
-    "effective_max_error_pct", "ram_limit_mb", "request_timeout_sec", "cache_bust",
-    "use_journey", "is_sandbox", "bytes_discarded_mb", "cache_hit_count",
+    "effective_max_error_pct", "ram_limit_mb", "request_timeout_sec", "cache_bust", "browser_simulation",
+    "p95_warn_only", "p95_sla_exceeded", "use_journey", "is_sandbox", "bytes_discarded_mb", "cache_hit_count",
     "cache_hit_pct", "cdn_cache_warning", "ram_mb", "verdict", "status_label",
     "knee_vus", "knee_rps", "knee_p95_ms", "bottleneck_summary", "capacity_reason",
     "linear_range", "optimal_point", "cliff_point", "latency_breakdown_json",

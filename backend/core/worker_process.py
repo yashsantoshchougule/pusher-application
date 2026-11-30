@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable
 import math
 import time
@@ -13,7 +13,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 import psutil
 
 from backend.core.circuit_breakers import CONSECUTIVE_429_LIMIT, CONSECUTIVE_5XX_LIMIT, RATE_429_WINDOW_SEC
-from backend.core.crash_diagnosis import bucket_for_latency, classify_error_code
+from backend.core.crash_diagnosis import LatencyBin, bucket_for_latency, classify_error_code
 from backend.core.http_runner import AiohttpLoadClient, get_fast_loop_factory
 from backend.core.journey_service import (
     CompiledJourneyStep,
@@ -25,8 +25,14 @@ from backend.core.system_limits import (
     RUSH_WARMUP_MIN_VUS,
     RUSH_WARMUP_RATIO,
     RUSH_WARMUP_SECONDS,
+    SOAK_RATIO,
+    SPIKE_BASE_RATIO,
+    SPIKE_END_PROGRESS,
+    SPIKE_START_PROGRESS,
     STEP_RAMP_MIN_SECONDS,
     STEP_RAMP_RATIOS,
+    STRESS_START_RATIO,
+    get_os_fd_cap,
 )
 
 DELTA_FLUSH_INTERVAL_SEC = 0.25
@@ -35,6 +41,48 @@ STARVATION_LOOP_LAG_MS = 500.0
 STARVATION_SUSTAINED_SEC = 5.0
 MAX_OVERFLOW_SAMPLES_PER_FLUSH = 250
 MAX_BREAKER_SAMPLES_PER_FLUSH = 200
+BROWSER_MAX_PARALLEL_ASSETS = 6
+BROWSER_ASSET_CACHE_TTL_SEC = 60.0
+BROWSER_ASSET_CACHE_MAX_ROUTES = 64
+BROWSER_COOKIE_LIMIT = 16
+BROWSER_COOKIE_MAX_BYTES = 2048
+
+
+def _update_vu_cookies(cookies: dict[str, str], updates: Sequence[tuple[str, str]] | None) -> str:
+    """Update a VU's bounded cookie jar and format a single HTTP Cookie header."""
+    if updates:
+        for name, val in updates:
+            if name in cookies:
+                del cookies[name]
+            elif len(cookies) >= BROWSER_COOKIE_LIMIT:
+                cookies.pop(next(iter(cookies)))
+            cookies[name] = val
+    if not cookies:
+        return ""
+    header = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    return header if len(header) <= BROWSER_COOKIE_MAX_BYTES else ""
+
+
+def _append_breaker_sample(samples: list[dict[str, Any]], sample: dict[str, Any]) -> None:
+    """Append a coordinator breaker sample without letting healthy bursts starve failures."""
+    if len(samples) < MAX_BREAKER_SAMPLES_PER_FLUSH:
+        samples.append(sample)
+        return
+    needs_keep = (not sample["ok"]) or int(samples[-1].get("status_code") or 0) >= 500
+    if not needs_keep:
+        return
+    evict_idx = next(
+        (
+            i for i, item in enumerate(samples)
+            if item.get("ok") and (i == 0 or int(samples[i - 1].get("status_code") or 0) < 500)
+        ),
+        None,
+    )
+    if evict_idx is None:
+        evict_idx = next((i for i, item in enumerate(samples) if item.get("ok")), None)
+    if evict_idx is not None:
+        samples.pop(evict_idx)
+        samples.append(sample)
 
 
 def normalize_traffic_mode(mode: str | None) -> str:
@@ -79,28 +127,26 @@ def calculate_active_vus(
 
     if mode == "spike_test":
         progress = min(1.0, elapsed / duration)
-        if 0.30 <= progress < 0.70:
+        if SPIKE_START_PROGRESS <= progress < SPIKE_END_PROGRESS:
             return target
-        return max(1, int(math.ceil(target * 0.25)))
+        return max(1, int(math.ceil(target * SPIKE_BASE_RATIO)))
 
     if mode == "stress_ladder":
         progress = min(1.0, elapsed / duration)
-        ratio = 0.10 + 0.90 * progress
+        ratio = STRESS_START_RATIO + (1.0 - STRESS_START_RATIO) * progress
         return max(1, min(target, int(math.ceil(target * ratio))))
 
     if mode == "soak_run":
-        return max(1, int(math.ceil(target * 0.80)))
+        return max(1, int(math.ceil(target * SOAK_RATIO)))
 
-    # capacity_rush: short warm-up phase then progressive saturation climb
+    # capacity_rush: short warm-up phase followed by immediate 100% surge
     warmup_vus = min(
         target,
         max(min(target, RUSH_WARMUP_MIN_VUS), int(math.ceil(target * RUSH_WARMUP_RATIO))),
     )
     if duration > RUSH_WARMUP_SECONDS and elapsed < RUSH_WARMUP_SECONDS:
         return max(1, warmup_vus)
-    ramp_window = max(1.0, duration - RUSH_WARMUP_SECONDS)
-    progress = max(0.0, min(1.0, (elapsed - RUSH_WARMUP_SECONDS) / ramp_window))
-    return max(1, min(target, int(math.ceil(warmup_vus + (target - warmup_vus) * progress))))
+    return target
 
 
 def worker_active_target(
@@ -149,9 +195,12 @@ class _ProcessWorkerRunner:
         self.guard_id = str(config.get("guard_id") or "")
         self.run_id = str(config.get("run_id") or "")
         self.guard_expires_at = float(config.get("guard_expires_at") or math.inf)
+        self.lease_deadline = config.get("lease_deadline")
         self.request_timeout_sec = max(1.0, float(config.get("request_timeout_sec", 5.0)))
         self.cache_bust = bool(config.get("cache_bust", True))
+        self.browser_simulation = bool(config.get("browser_simulation", False))
         self.use_journey = bool(config.get("use_journey", False))
+        self._asset_cache: OrderedDict[str, tuple[float, list[str]]] = OrderedDict()
         self.start_time = float(config.get("start_time") or time.time())
         self.run_epoch = int(self.start_time * 1000)
 
@@ -165,6 +214,8 @@ class _ProcessWorkerRunner:
         self.mp_start_event = mp_start_event
 
         self.local_stop = asyncio.Event()
+        self._vu_wake_event = asyncio.Event()
+        self._active_vu_limit: int = self.worker_vu_cap
         self.scaling_paused = False
         self.loop_lag_ms = 0.0
         self.trip_reason: str | None = None
@@ -188,7 +239,7 @@ class _ProcessWorkerRunner:
         self._d_bytes = 0
         self._d_cache_hits = 0
         self._d_max_latency = 0.0
-        self._d_buckets: dict[str, int] = defaultdict(int)
+        self._d_buckets: dict[LatencyBin, int] = defaultdict(int)
         self._d_overflow: list[float] = []
         self._d_breaker_samples: list[dict[str, Any]] = []
         self._local_429s: deque[float] = deque(maxlen=CONSECUTIVE_429_LIMIT)
@@ -201,15 +252,39 @@ class _ProcessWorkerRunner:
         self._base_path = base_split.path or "/"
         self._global_vu_offset = self.worker_id * self.worker_vu_cap
 
+    def _wake_workers(self) -> None:
+        ev = self._vu_wake_event
+        ev.set()
+        self._vu_wake_event = asyncio.Event()
+
+    def _stagger_delay(self, vu_index: int) -> float:
+        if self.global_target_vus < 64:
+            return 0.0
+        stagger_slots = 250 if self.global_target_vus >= 500 else 64
+        return ((self.worker_id * 17 + vu_index) % stagger_slots) * 0.004
+
+    async def _micro_stagger(self, vu_index: int) -> None:
+        delay = self._stagger_delay(vu_index)
+        if delay > 0:
+            await asyncio.sleep(delay)
+
     def _guard_remaining(self, now_wall: float) -> float:
         if not math.isfinite(self.guard_expires_at):
             return math.inf
         return self.guard_expires_at - now_wall
 
+    def _authorization_failure(self) -> str | None:
+        if self.lease_deadline is not None and time.monotonic() >= self.lease_deadline.value:
+            return "TRIPPED (Run coordination lease expired)"
+        if self._guard_remaining(time.time()) <= 0:
+            return "TRIPPED (Guard verification expired)"
+        return None
+
     def _trigger_trip(self, reason: str) -> None:
         if self.trip_reason is None:
             self.trip_reason = reason
         self.local_stop.set()
+        self._wake_workers()
 
     def _record_result(
         self,
@@ -272,15 +347,14 @@ class _ProcessWorkerRunner:
         elif 0 < status_code < 500:
             self._local_5xx = 0
 
-        # Worker-local fast checks remain active after this bounded coordinator batch fills.
-        if len(self._d_breaker_samples) < MAX_BREAKER_SAMPLES_PER_FLUSH:
-            self._d_breaker_samples.append({
-                "ts": now,
-                "status_code": status_code,
-                "error_code": err_code,
-                "latency_ms": latency_ms,
-                "ok": ok,
-            })
+        # Prioritize failures and 5xx-resetting OK samples when coordinator batch capacity fills.
+        _append_breaker_sample(self._d_breaker_samples, {
+            "ts": now,
+            "status_code": status_code,
+            "error_code": err_code,
+            "latency_ms": latency_ms,
+            "ok": ok,
+        })
 
         part_key = f"{method} {part_name or path}"
         pstat = self._d_part_stats.get(part_key)
@@ -307,16 +381,19 @@ class _ProcessWorkerRunner:
         if not ok:
             pstat["failed"] += 1
             canon = classify_error_code(err_code, status_code)
+            if canon in ("http_4xx", "http_5xx") and 400 <= status_code < 600:
+                canon = f"http_{status_code}"
             pstat["codes"][canon] += 1
             if pstat["first_err_sec"] is None:
+                active_local = min(len(self._worker_tasks), self._active_vu_limit) if self._worker_tasks else 1
                 pstat["first_err_sec"] = max(0, int(now - self.start_time))
-                pstat["first_err_vus"] = max(1, len(self._worker_tasks) * self.worker_count)
+                pstat["first_err_vus"] = max(1, active_local * self.worker_count)
 
         if step_index is not None:
             s_entry = self._d_step_stats.get(step_index)
             if s_entry is None:
-                # [total, failed, lat_sum, min_ms, max_ms]
-                s_entry = [0.0, 0.0, 0.0, latency_ms, latency_ms]
+                # [total, failed, lat_sum, min_ms, max_ms, last_http_status, observed_at]
+                s_entry = [0.0, 0.0, 0.0, latency_ms, latency_ms, 0, 0.0]
                 self._d_step_stats[step_index] = s_entry
             s_entry[0] += 1
             if not ok:
@@ -326,6 +403,78 @@ class _ProcessWorkerRunner:
                 s_entry[3] = latency_ms
             if latency_ms > s_entry[4]:
                 s_entry[4] = latency_ms
+            if 100 <= status_code < 600:
+                s_entry[5] = status_code
+                s_entry[6] = now
+
+    def _cached_route_assets(self, route_key: str) -> list[str] | None:
+        entry = self._asset_cache.get(route_key)
+        if entry is None:
+            return None
+        expires_at, assets = entry
+        if time.monotonic() >= expires_at:
+            self._asset_cache.pop(route_key, None)
+            return None
+        self._asset_cache.move_to_end(route_key)
+        return assets
+
+    def _store_route_assets(self, route_key: str, assets: list[str]) -> None:
+        self._asset_cache[route_key] = (time.monotonic() + BROWSER_ASSET_CACHE_TTL_SEC, list(assets))
+        self._asset_cache.move_to_end(route_key)
+        while len(self._asset_cache) > BROWSER_ASSET_CACHE_MAX_ROUTES:
+            self._asset_cache.popitem(last=False)
+
+    async def _fetch_page_assets(
+        self,
+        client: AiohttpLoadClient,
+        page_url: str,
+        assets: list[str],
+        base_headers: dict[str, str],
+        cookie_header: str,
+    ) -> None:
+        """Fetch page sub-resources in 6-wide parallel streams matching browser HTTP concurrency."""
+        if not assets:
+            return
+        sem = asyncio.Semaphore(BROWSER_MAX_PARALLEL_ASSETS)
+
+        async def _fetch_one(asset_url: str) -> None:
+            if self.local_stop.is_set() or self.mp_stop_event.is_set():
+                return
+            async with sem:
+                if self.local_stop.is_set() or self.mp_stop_event.is_set():
+                    return
+                if reason := self._authorization_failure():
+                    self._trigger_trip(reason)
+                    return
+                headers = dict(base_headers)
+                headers["Referer"] = page_url
+                headers["Accept"] = "*/*"
+                if cookie_header:
+                    headers["Cookie"] = cookie_header
+                if self.cache_bust:
+                    headers["Cache-Control"] = "no-cache"
+                self._inflight += 1
+                if self._inflight > self._inflight_peak:
+                    self._inflight_peak = self._inflight
+                try:
+                    asset_res = await client.execute_request(
+                        "GET",
+                        asset_url,
+                        headers=headers,
+                        capture=False,
+                        browser_headers=True,
+                    )
+                finally:
+                    self._inflight = max(0, self._inflight - 1)
+                asset_path = urlsplit(asset_url).path or "/"
+                self._record_result(
+                    asset_res,
+                    method="GET",
+                    path=asset_path,
+                    part_name="Page Assets (CSS/JS/Media)",
+                )
+
+        await asyncio.gather(*(_fetch_one(u) for u in assets), return_exceptions=True)
 
     async def _vu_worker(self, client: AiohttpLoadClient, vu_index: int) -> None:
         seq = 0
@@ -334,25 +483,56 @@ class _ProcessWorkerRunner:
             base_headers["X-Pusher-Guard-ID"] = self.guard_id
         if self.run_id:
             base_headers["X-Pusher-Run-ID"] = self.run_id
+        cookies: dict[str, str] = {}
+        cookie_header = ""
 
+        await self._micro_stagger(vu_index)
         while not self.local_stop.is_set() and not self.mp_stop_event.is_set():
-            if self._guard_remaining(time.time()) <= 0:
-                self._trigger_trip("TRIPPED (Guard verification expired)")
+            if vu_index >= self._active_vu_limit:
+                await self._vu_wake_event.wait()
+                continue
+            if reason := self._authorization_failure():
+                self._trigger_trip(reason)
                 break
             seq += 1
             url = render_journey_value(self.target_url, {}, vu_index=self._global_vu_offset + vu_index)
             if self.cache_bust:
                 url = _append_cache_buster(url, f"{self.run_epoch}_{vu_index}_{seq}")
 
+            req_headers = dict(base_headers)
+            route_assets: list[str] | None = None
+            need_discovery = False
+            if self.browser_simulation:
+                if cookie_header:
+                    req_headers["Cookie"] = cookie_header
+                route_assets = self._cached_route_assets(self._base_path)
+                need_discovery = route_assets is None
+
             self._inflight += 1
             if self._inflight > self._inflight_peak:
                 self._inflight_peak = self._inflight
             try:
-                res = await client.execute_request("GET", url, headers=base_headers, capture=False)
+                res = await client.execute_request(
+                    "GET",
+                    url,
+                    headers=req_headers,
+                    capture=False,
+                    extract_assets=need_discovery,
+                    browser_headers=self.browser_simulation,
+                    capture_cookies=self.browser_simulation,
+                )
             finally:
                 self._inflight = max(0, self._inflight - 1)
 
             self._record_result(res, method="GET", path=self._base_path, part_name="Primary Endpoint")
+            if self.browser_simulation:
+                if res.get("set_cookies"):
+                    cookie_header = _update_vu_cookies(cookies, res["set_cookies"])
+                if need_discovery and res.get("ok"):
+                    route_assets = list(res.get("assets") or [])
+                    self._store_route_assets(self._base_path, route_assets)
+                if res.get("ok") and route_assets:
+                    await self._fetch_page_assets(client, url, route_assets, base_headers, cookie_header)
             await asyncio.sleep(0)
 
     async def _vu_journey_worker(self, client: AiohttpLoadClient, vu_index: int) -> None:
@@ -363,17 +543,24 @@ class _ProcessWorkerRunner:
             base_headers["X-Pusher-Guard-ID"] = self.guard_id
         if self.run_id:
             base_headers["X-Pusher-Run-ID"] = self.run_id
+        cookies: dict[str, str] = {}
 
+        await self._micro_stagger(vu_index)
         while not self.local_stop.is_set() and not self.mp_stop_event.is_set():
+            if vu_index >= self._active_vu_limit:
+                await self._vu_wake_event.wait()
+                continue
             seq += 1
             extracted_vars: dict[str, str] = {}
             completed_steps = 0
+            cookies.clear()
+            cookie_header = ""
 
             for idx, step in enumerate(self.journey_steps):
                 if self.local_stop.is_set() or self.mp_stop_event.is_set():
                     break
-                if self._guard_remaining(time.time()) <= 0:
-                    self._trigger_trip("TRIPPED (Guard verification expired)")
+                if reason := self._authorization_failure():
+                    self._trigger_trip(reason)
                     break
                 rel_path = render_journey_value(step.path, extracted_vars, vu_index=global_vu)
                 req_url = urljoin(self._base_origin, rel_path.lstrip("/"))
@@ -388,6 +575,15 @@ class _ProcessWorkerRunner:
                     if step.body is not None
                     else None
                 )
+                route_key = step.path.split("?", 1)[0]
+                route_assets: list[str] | None = None
+                need_discovery = False
+                if self.browser_simulation:
+                    if cookie_header and "Cookie" not in req_headers and "cookie" not in req_headers:
+                        req_headers["Cookie"] = cookie_header
+                    if step.method == "GET":
+                        route_assets = self._cached_route_assets(route_key)
+                        need_discovery = route_assets is None
 
                 self._inflight += 1
                 if self._inflight > self._inflight_peak:
@@ -399,6 +595,9 @@ class _ProcessWorkerRunner:
                         headers=req_headers,
                         body=req_body,
                         capture=bool(step.extract_json_key),
+                        extract_assets=need_discovery,
+                        browser_headers=self.browser_simulation,
+                        capture_cookies=self.browser_simulation,
                     )
                 finally:
                     self._inflight = max(0, self._inflight - 1)
@@ -412,13 +611,21 @@ class _ProcessWorkerRunner:
                 self._record_result(
                     step_res,
                     method=step.method,
-                    path=step.path.split("?", 1)[0],
+                    path=route_key,
                     part_name=step.name,
                     step_index=idx,
                 )
 
                 if error:
                     break
+                if self.browser_simulation:
+                    if res.get("set_cookies"):
+                        cookie_header = _update_vu_cookies(cookies, res["set_cookies"])
+                    if need_discovery:
+                        route_assets = list(res.get("assets") or [])
+                        self._store_route_assets(route_key, route_assets)
+                    if step.method == "GET" and route_assets:
+                        await self._fetch_page_assets(client, req_url, route_assets, base_headers, cookie_header)
                 completed_steps += 1
 
             if completed_steps == len(self.journey_steps):
@@ -431,16 +638,16 @@ class _ProcessWorkerRunner:
         worker_fn: Callable[[AiohttpLoadClient, int], Awaitable[None]],
         desired_count: int,
     ) -> None:
+        target = max(0, min(self.worker_vu_cap, int(desired_count)))
+        prev_active = self._active_vu_limit
+        self._active_vu_limit = target
         current = len(self._worker_tasks)
-        if desired_count > current:
-            for vu_idx in range(current, desired_count):
+        if target > current:
+            for vu_idx in range(current, target):
                 task = asyncio.create_task(worker_fn(client, vu_idx))
                 self._worker_tasks.append(task)
-        elif desired_count < current:
-            to_cancel = self._worker_tasks[desired_count:]
-            self._worker_tasks = self._worker_tasks[:desired_count]
-            for task in to_cancel:
-                task.cancel()
+        if target > prev_active:
+            self._wake_workers()
 
     def _flush_delta(self, *, force: bool = False) -> None:
         if not force and self._d_total == 0 and self._inflight == 0 and self.trip_reason is None:
@@ -453,7 +660,7 @@ class _ProcessWorkerRunner:
         payload = {
             "type": "delta",
             "worker_id": self.worker_id,
-            "active_vus": len(self._worker_tasks),
+            "active_vus": min(len(self._worker_tasks), self._active_vu_limit),
             "total": self._d_total,
             "status_2xx": self._d_2xx,
             "status_3xx": self._d_3xx,
@@ -521,11 +728,15 @@ class _ProcessWorkerRunner:
 
     async def run(self) -> None:
         try:
+            conn_cap = self.worker_vu_cap
+            if self.browser_simulation:
+                fd_share = max(self.worker_vu_cap, get_os_fd_cap() // max(1, self.worker_count))
+                conn_cap = min(fd_share, max(self.worker_vu_cap, self.worker_vu_cap * 4))
             async with AiohttpLoadClient(
                 self.target_url,
                 self.is_sandbox,
                 timeout=self.request_timeout_sec,
-                connections=self.worker_vu_cap,
+                connections=conn_cap,
             ) as client:
                 try:
                     self.delta_queue.put_nowait({"type": "ready", "worker_id": self.worker_id})
@@ -539,6 +750,7 @@ class _ProcessWorkerRunner:
                     return
 
                 worker_fn = self._vu_journey_worker if self.use_journey and self.journey_steps else self._vu_worker
+                self._active_vu_limit = 0
                 initial = worker_active_target(
                     self.traffic_mode,
                     self.global_target_vus,
@@ -556,10 +768,10 @@ class _ProcessWorkerRunner:
                     wall = time.time()
                     elapsed = wall - self.start_time
                     remaining = self.duration_sec - elapsed
-                    guard_remaining = self._guard_remaining(wall)
-                    if remaining <= 0 or guard_remaining <= 0:
-                        if guard_remaining <= 0:
-                            self._trigger_trip("TRIPPED (Guard verification expired)")
+                    reason = self._authorization_failure()
+                    if remaining <= 0 or reason:
+                        if reason:
+                            self._trigger_trip(reason)
                         break
 
                     if not self.scaling_paused:
@@ -579,7 +791,8 @@ class _ProcessWorkerRunner:
                         last_flush = mono
                         self._flush_delta()
 
-                    sleep_for = max(0.01, min(remaining, guard_remaining, DELTA_FLUSH_INTERVAL_SEC))
+                    lease_remaining = math.inf if self.lease_deadline is None else self.lease_deadline.value - mono
+                    sleep_for = max(0.01, min(remaining, self._guard_remaining(wall), lease_remaining, DELTA_FLUSH_INTERVAL_SEC))
                     t0 = time.perf_counter()
                     try:
                         await asyncio.wait_for(self.local_stop.wait(), timeout=sleep_for)
@@ -601,6 +814,7 @@ class _ProcessWorkerRunner:
             self._trigger_trip(f"STOPPED (WORKER_ERROR: {type(exc).__name__})")
         finally:
             self.local_stop.set()
+            self._wake_workers()
             for task in self._worker_tasks:
                 task.cancel()
             if self._worker_tasks:

@@ -1,0 +1,22 @@
+name: Staging uptime
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  staging:
+    if: ${{ vars.PUSHER_STAGING_ORIGIN != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check staging from outside the deployment
+        env:
+          PUSHER_STAGING_ORIGIN: ${{ vars.PUSHER_STAGING_ORIGIN }}
+          PUSHER_STAGING_ALERT_WEBHOOK: ${{ secrets.PUSHER_STAGING_ALERT_WEBHOOK }}
+        run: python3 'supporting files/testing/verification/check_staging_uptime.py'

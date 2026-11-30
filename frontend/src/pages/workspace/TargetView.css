@@ -152,7 +152,34 @@
 .target-step-actions { gap: 8px; }
 .target-step-actions > .target-verify { flex: 1 1 12rem; }
 .target-step .target-download { width: 100%; background: color-mix(in srgb, var(--accent) 7%, var(--surface)); }
-.app-shell .target-step :is(.target-download, .target-verify, .target-kill):not(.quiet) { min-height: 38px; font-weight: 750; text-transform: uppercase; }
+.target-guard-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.target-guard-actions > button { flex: 1 1 11rem; width: auto; }
+.target-guard-secondary { background: var(--surface); }
+.app-shell .target-step :is(.target-download, .target-guard-secondary, .target-verify, .target-kill):not(.quiet) { min-height: 38px; font-weight: 750; text-transform: uppercase; }
+.target-snippet-box {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--subtle);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+}
+.target-snippet-box strong { font-size: .74rem; text-transform: uppercase; }
+.target-snippet-box p { margin: 0; font-size: .72rem; color: var(--muted); }
+.target-copy-snippet { min-height: 30px; padding: 4px 10px; font-size: .7rem; font-weight: 700; text-transform: uppercase; }
+.target-snippet-code {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--subtle);
+  border-radius: 8px;
+  background: var(--field);
+  color: var(--text);
+  font-size: .7rem;
+  line-height: 1.5;
+  overflow-x: auto;
+  max-width: 100%;
+}
 [data-theme="light"] .target-verify { background: var(--target-solid-success); color: var(--target-solid-ink); }
 [data-theme="light"] .target-verify:hover:not(:disabled) { background: color-mix(in srgb, var(--target-solid-success) 86%, var(--text)); }
 [data-theme="light"] .target-kill { background: var(--target-error-bg); }
@@ -164,7 +191,8 @@
 .target-timer .target-clock { font-size: 2rem; font-weight: 800; line-height: 1.2; letter-spacing: .1em; font-variant-numeric: tabular-nums; }
 .target-timer small { font-size: .7rem; line-height: 1.45; }
 .target-diagnostics p { font-size: .75rem; }
-.target-diagnostics .quiet { justify-self: start; min-height: 22px; padding: 0; font-size: .7rem; }
+.target-guide-link { justify-self: start; padding-block: .25rem; font-size: .78rem; font-weight: 650; text-decoration: underline; }
+.target-page .target-ribbon > .actions { min-width: 0; }
 .app-shell .target-invariants h2 { font-size: .73rem; }
 .target-invariants ul { display: grid; gap: 5px; margin: 0; padding-inline-start: 14px; color: var(--muted); font-size: .66rem; list-style: disc; }
 

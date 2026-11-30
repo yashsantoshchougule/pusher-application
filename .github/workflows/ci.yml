@@ -11,6 +11,20 @@ permissions:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: pusher_ci
+          POSTGRES_PASSWORD: ci-fixture-only
+          POSTGRES_DB: pusher_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pusher_ci -d pusher_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -18,9 +32,12 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install uv==0.11.28
       - run: uv sync --locked
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-core fonts-wqy-microhei
       - run: uv run --locked python -m compileall -q backend
       - run: uv run --locked python "supporting files/testing/unit/verify_docs_integrity.py"
       - run: uv run --locked pytest -q
+        env:
+          PUSHER_TEST_POSTGRES_DSN: postgresql://pusher_ci:ci-fixture-only@127.0.0.1:5432/pusher_ci
       - run: uv run --locked pip-audit --local --progress-spinner off
 
   frontend:

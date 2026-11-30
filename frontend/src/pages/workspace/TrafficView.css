@@ -31,6 +31,7 @@
 
 .traffic-panels { margin: 0; padding: 0; border: 0; min-width: 0; }
 .traffic-column { display: grid; align-content: start; gap: 16px; }
+.traffic-schedule-warning { color: var(--warning); font-size: .73rem; font-weight: 700; }
 .app-shell .traffic-column h2 {
   font-size: .95rem;
   font-weight: 800;
@@ -48,6 +49,7 @@
 }
 .traffic-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .traffic-options-four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.traffic-options-five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .app-shell .traffic-page .traffic-options button:not(.quiet) {
   padding-inline: 5px;
   line-height: 1.2;
@@ -165,6 +167,6 @@
   .traffic-page, .traffic-form { gap: 16px; }
 }
 @media (max-width: 540px) {
-  .traffic-options-four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .traffic-options-four, .traffic-options-five { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .traffic-save { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 }

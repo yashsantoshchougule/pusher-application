@@ -1,7 +1,7 @@
 # Memory Management, Container Caps & Multi-Tenant Resource Rules
 
 ## 1. Golden Memory Rule (Cloud & Multi-Tenant Reality)
-In a deployed **web application**, all load-generation VUs execute inside the **backend server / worker tier**, NOT the visitor's browser. Without strict server-side admission, chunk discarding, and container memory guards, one heavy test—or two concurrent operators—can trigger an OS/container **OOMKill** crash.
+In RampPilot's PC-based `local_app` runtime (`This PC`), load-generation VUs execute inside the local FastAPI coordinator and worker processes on the operator's own PC (not in a hosted engine or inside browser tabs); in containerized verification topologies (`production`), VUs execute inside the backend server / worker tier. Without strict admission, chunk discarding, and OS/container memory guards, heavy runs can exhaust system RAM or trigger an OS/container **OOMKill** crash.
 
 ---
 
@@ -10,7 +10,8 @@ In a deployed **web application**, all load-generation VUs execute inside the **
 | Parameter | Enforced Value / Formula | Notes |
 | :--- | :--- | :--- |
 | **Base Engine Overhead** | `50 MB` | Coordinator event loop & baseline runtime state |
-| **Per-VU RAM Footprint** | `0.20 MB` (`200 KB`) | Bounded via `4 KB` chunk streaming & socket reuse |
+| **Per-VU RAM Footprint (Standard)** | `0.20 MB` (`200 KB`) | Bounded via `4 KB` chunk streaming & socket reuse |
+| **Per-VU RAM Footprint (Browser-Weight)** | `0.35 MB` (`350 KB`) | Opt-in 6-wide HTML sub-resource burst, per-VU cookies (`<= 2 KB`), & compression |
 | **Minimum RAM Limit Floor** | `51 MB` (Profiles & Load API aligned) | Enforced identically across `profile_router.py`, `profile_service.py`, `load_router.py`, and UI sliders |
 | **Default RAM Ceiling** | `500 MB` (`2,250 Max VUs`) | Standard admission budget for single runs |
 | **Maximum Software Ceiling** | `4,096 MB` (`4 GB`) | Hard upper bound per single run (`MAX_RAM_BUDGET_MB`) |
@@ -21,12 +22,12 @@ In a deployed **web application**, all load-generation VUs execute inside the **
 
 ## 3. Container & Multi-Tenant Host Safety Clauses (Web App Upgrades)
 
-### Rule 3.1: Linux Container Cgroup Memory Detection (No Blind Host Over-Reporting)
-On shared Docker/PaaS platforms (Render, Railway, Fly.io, Cloud Run, Kubernetes), `psutil.virtual_memory().total` often reports the underlying bare-metal node's RAM (e.g., `64 GB`) instead of the container's real memory quota (e.g., `1 GB` or `2 GB`).
+### Rule 3.1: Linux Container Cgroup & Live Free Memory Detection (No Blind Host Over-Reporting)
+On shared Docker/PaaS platforms (Render, Railway, Fly.io, Cloud Run, Kubernetes), `psutil.virtual_memory().total` often reports the underlying bare-metal node's RAM (e.g., `64 GB`) instead of the container's real memory quota (e.g., `1 GB` or `2 GB`), while local laptops fluctuate in live free RAM (`psutil.virtual_memory().available`).
 * **Enforced Calculation**:
   $$\text{Effective Host RAM MB} = \min\!\left(\text{psutil\_total\_mb},\ \text{cgroup\_memory\_limit\_mb\_if\_present}\right)$$
-  $$\text{Max Safe RAM Budget MB} = \min\!\left(4096,\ \left\lfloor \text{Effective Host RAM MB} \times 0.75 \right\rfloor\right)$$
-* Read `/sys/fs/cgroup/memory.max` (cgroup v2, ignoring `"max"`) or `/sys/fs/cgroup/memory/memory.limit_in_bytes` (cgroup v1) when running on Linux containers.
+  $$\text{Max Safe RAM Budget MB} = \min\!\left(4096,\ \left\lfloor \text{Effective Host RAM MB} \times 0.75 \right\rfloor,\ \text{available\_system\_ram\_mb}\right)$$
+* Read `/sys/fs/cgroup/memory.max` (cgroup v2, ignoring `"max"`) or `/sys/fs/cgroup/memory/memory.limit_in_bytes` (cgroup v1) when running on Linux containers. In `local_app` (`This PC`) and `local_dev`, presets up to `Max Safe RAM Budget MB` (`2,048 MB`, `4,096 MB`) unlock dynamically whenever host total and free RAM support them, while the console displays **Test RAM** (distinguishing measured `worker_rss` from shared-process `estimated`), **PC RAM used**, and **PC RAM available** separately from the **Safe test budget**.
 
 ### Rule 3.2: Multi-Tenant Host-Wide VU **and** RAM Reservation (`RunManager`)
 Checking only concurrent VUs is insufficient when multiple users select `2 GB`–`4 GB` runs simultaneously.

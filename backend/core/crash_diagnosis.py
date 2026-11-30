@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -19,6 +20,9 @@ LATENCY_HISTOGRAM_BUCKETS: list[tuple[str, float]] = [
 ]
 
 BUCKET_KEYS: tuple[str, ...] = tuple(name for name, _ in LATENCY_HISTOGRAM_BUCKETS)
+MAX_PRECISE_LATENCY_MS = 10_000
+_COARSE_LIMITS = tuple(limit for _, limit in LATENCY_HISTOGRAM_BUCKETS)
+LatencyBin = int | str
 BUCKET_LOWER_MS: dict[str, float] = {
     "b50": 0.0,
     "b100": 50.0,
@@ -60,13 +64,18 @@ BUCKET_WEIGHT_MS: dict[str, float] = {
 }
 
 
-def bucket_for_latency(latency_ms: float) -> str:
-    """Map a millisecond latency reading to its canonical bounded histogram bucket key."""
-    val = max(0.0, float(latency_ms))
-    for name, upper in LATENCY_HISTOGRAM_BUCKETS:
-        if val <= upper:
-            return name
-    return "b_over"
+def bucket_for_latency(latency_ms: float) -> LatencyBin:
+    """Round within the request timeout range and retain a bounded overflow bucket."""
+    return round(max(0.0, latency_ms)) if latency_ms <= MAX_PRECISE_LATENCY_MS else "b_over"
+
+
+def coarse_latency_distribution(buckets: Mapping[LatencyBin, int]) -> dict[str, int]:
+    """Keep the public report's existing histogram intervals."""
+    result = dict.fromkeys(BUCKET_KEYS, 0)
+    for key, count in buckets.items():
+        name = BUCKET_KEYS[bisect_left(_COARSE_LIMITS, key)] if isinstance(key, int) else key
+        result[name] += count
+    return result
 
 
 def _normalize_buckets(buckets: Mapping[str, int] | Sequence[tuple[str, int]] | Sequence[int]) -> dict[str, int]:
@@ -87,11 +96,23 @@ def _normalize_buckets(buckets: Mapping[str, int] | Sequence[tuple[str, int]] | 
 
 
 def histogram_percentile(
-    buckets: Mapping[str, int] | Sequence[tuple[str, int]] | Sequence[int],
+    buckets: Mapping[LatencyBin, int] | Sequence[tuple[str, int]] | Sequence[int],
     percentile: float,
     overflow_latencies: Sequence[float] | None = None,
 ) -> float:
-    """Estimate a latency percentile (e.g. 50.0, 95.0, 99.0) via linear bucket interpolation."""
+    """Calculate from compact millisecond counts, with support for legacy interval counts."""
+    if isinstance(buckets, Mapping) and any(isinstance(key, int) for key in buckets):
+        rank = max(1.0, min(100.0, max(0.0, percentile)) * sum(buckets.values()) / 100.0)
+        for bucket in sorted(key for key in buckets if isinstance(key, int)):
+            rank -= buckets[bucket]
+            if rank <= 0:
+                return float(bucket)
+        if overflow_latencies:
+            samples = sorted(float(x) for x in overflow_latencies)
+            overflow = max(1, buckets.get("b_over", 0))
+            pos = max(0, min(len(samples) - 1, int((rank - 1) * len(samples) / overflow)))
+            return round(samples[pos], 1)
+        return float(MAX_PRECISE_LATENCY_MS)
     counts = _normalize_buckets(buckets)
     total = sum(counts.values())
     if total <= 0:

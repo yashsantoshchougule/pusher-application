@@ -22,7 +22,7 @@
 | **6** | **Backups** | `MANDATORY` | Enable automated daily Supabase PITR/backups stored outside the app container filesystem. |
 | **7** | **Testing a Restore** | `MANDATORY` | Periodically verify backup restores onto a staging database to prove integrity before incidents occur. |
 | **8** | **Transactions** | `MANDATORY` | Wrap multi-table state changes (e.g., guard generation quota log + active target update + old guard burn) in atomic DB transactions (`BEGIN ... COMMIT`). |
-| **9** | **Race Conditions** | `MANDATORY` | Prevent concurrent quota bypass (`3 guards / 24h`) and duplicate active runs per operator via transactional DB checks + `RunManager` lock discipline. |
+| **9** | **Race Conditions** | `MANDATORY` | Prevent concurrent quota bypass (`3 guards / 24h`, `5 load-test starts / 24h`) and duplicate active runs per operator via transactional DB checks + `RunManager` lock discipline. |
 | **10** | **Row Locking** | `MANDATORY` | Use `SELECT ... FOR UPDATE` (or serialized conditional updates) when consuming guard quota or burning tokens across workers. |
 | **11** | **Unique Constraints** | `MANDATORY` | Enforce `UNIQUE` constraints on `run_id`, `revoked_guard_ids.guard_id`, `user_profiles.user_key`, and email identities at the database level. |
 | **12** | **Foreign Keys** | `MANDATORY` | Enforce foreign key integrity (`ON DELETE CASCADE` / `RESTRICT` as appropriate) across operator-scoped tables. |
@@ -131,7 +131,7 @@
 | **80** | **Proration** | `CONDITIONAL / N/A (YAGNI)` | Defer unless paid mid-cycle upgrades are enabled. |
 | **81** | **Sales Tax and VAT** | `CONDITIONAL / N/A (YAGNI)` | Defer unless commercial checkout is enabled (use Stripe Tax / Tax engine). |
 | **82** | **Invoices** | `CONDITIONAL / N/A (YAGNI)` | Note: Pusher already exports Vector **Load Test PDF Reports** (`reportlab`); financial invoices apply only if billing is enabled. |
-| **83** | **Usage Limits** | `MANDATORY` | Enforce strict per-user & host-wide quotas today: `3 guards / 24h`, single concurrent run per operator, `reserved_other_vus` + `reserved_other_ram_mb` ceiling, `max_safe_ram_mb`, and `duration_sec` caps. |
+| **83** | **Usage Limits** | `MANDATORY` | Enforce strict per-user & host-wide quotas today: `3 guards / 24h`, `5 load-test starts / 24h`, single concurrent run per operator, `reserved_other_vus` + `reserved_other_ram_mb` ceiling, `max_safe_ram_mb`, and `duration_sec` caps. |
 
 ---
 

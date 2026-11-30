@@ -17,6 +17,13 @@ from backend.core.supabase_admin import supabase_admin
 router = APIRouter(tags=["Authentication"])
 
 
+OAUTH_MINIMAL_SCOPES: dict[str, str] = {
+    "google": "openid email profile",
+    "github": "read:user user:email",
+}
+TERMS_VERSION = "1"
+
+
 class TokenVerifyRequest(BaseModel):
     token: str = Field(min_length=1, max_length=16384)
 
@@ -30,6 +37,7 @@ class UserProfileResponse(BaseModel):
     mfa_verified: bool = False
     first_name: str | None = None
     last_name: str | None = None
+    terms_version: str | None = None
 
 
 @router.get("/health")
@@ -55,6 +63,7 @@ async def get_my_profile(user: AuthenticatedUser = Depends(get_current_user)) ->
         mfa_verified=user.mfa_verified,
         first_name=user.metadata.get("first_name"),
         last_name=user.metadata.get("last_name"),
+        terms_version=str(user.metadata["terms_version"]) if user.metadata.get("terms_version") is not None else None,
     )
 
 
@@ -94,10 +103,12 @@ async def admin_only_check(user: AuthenticatedUser = Depends(get_admin_user)) ->
 
 @router.get("/oauth/config")
 async def get_oauth_config() -> dict[str, Any]:
-    """Return client-safe OAuth identifiers (zero client secrets exposed)."""
+    """Return client-safe OAuth identifiers and minimal scopes (zero client secrets exposed)."""
     return {
         "google_client_id": settings.google_client_id,
         "github_client_id": settings.github_client_id,
         "has_google_secret": bool(settings.google_client_secret),
         "has_github_secret": bool(settings.github_client_secret),
+        "scopes": OAUTH_MINIMAL_SCOPES,
+        "terms_version": TERMS_VERSION,
     }

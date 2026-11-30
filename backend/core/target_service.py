@@ -80,7 +80,7 @@ def normalize_guard_device(device_id: str | None) -> str | None:
     device = (device_id or "").strip()
     if len(device) > 256 or any(not 33 <= ord(char) <= 126 for char in device):
         raise DestinationError("The Guard device ID is invalid.")
-    if not device and settings.is_production:
+    if not device and (settings.is_production or settings.is_local_app):
         raise DestinationError("A Guard device ID is required.")
     return device or None
 
@@ -134,7 +134,7 @@ async def async_burn_guard_id(
             offending_device_hash=offending_device_hash,
         )
     cancel_guard_dry_runs(guard_id, expired=reason == "EXPIRED_48H")
-    store = active_target()
+    store = await async_active_target()
     store.revoked_guard_ids.add(guard_id)
     store.last_revoked_guard_id = guard_id
     store.last_burn_reason = reason
@@ -163,6 +163,8 @@ class PersistentGenerationsList:
         self.store = store
 
     def _get_items(self) -> list[float]:
+        if get_postgres_repository() is not None:
+            return []
         conn = get_sqlite_connection()
         try:
             cutoff = time.time() - self.store.RATE_LIMIT_WINDOW_SECONDS
@@ -517,15 +519,12 @@ class ActiveTargetStore:
         return rem
 
     async def async_get_remaining_seconds(self) -> int:
+        if self.guard_id and self.expires_at > 0 and int(time.time()) >= self.expires_at:
+            await self.async_revoke(self.guard_id, "EXPIRED_48H")
+            return 0
         if not self.is_verified or not self.active_guard_active or self.expires_at == 0:
             return 0
-        now = int(time.time())
-        rem = self.expires_at - now
-        if rem <= 0:
-            if self.guard_id:
-                await self.async_revoke(self.guard_id, "EXPIRED_48H")
-            return 0
-        return rem
+        return max(0, self.expires_at - int(time.time()))
 
 
 target_store = ActiveTargetStore(defer_load=True)
@@ -932,9 +931,12 @@ async def async_generate_pusher_guard_file(
     device_id = normalize_guard_device(device_id)
     store = await async_active_target()
     if store.guard_id is not None:
-        raise GuardActiveConflictError(
-            f"An active Guard ({store.guard_id}) already exists. You must kill it first (POST /api/target/kill) before generating a new pusher_guard.py."
-        )
+        if store.expires_at > 0 and int(time.time()) >= store.expires_at:
+            await store.async_revoke(store.guard_id, "EXPIRED_48H")
+        else:
+            raise GuardActiveConflictError(
+                f"An active Guard ({store.guard_id}) already exists. You must kill it first (POST /api/target/kill) before generating a new pusher_guard.py."
+            )
 
     issued_at = int(time.time())
     expires_at = issued_at + 172800

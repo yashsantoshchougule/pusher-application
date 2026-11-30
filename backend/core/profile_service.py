@@ -21,6 +21,7 @@ from backend.core.dry_run_control import active_dry_runs
 from backend.core.load_engine import broadcast_ws_telemetry
 from backend.core.operator_lifecycle import active_requests, deleting_operators, operator_deletion, operator_digest, set_operator_deletion
 from backend.core.run_manager import run_manager
+from backend.core.run_leases import production_leases
 from backend.core.supabase_admin import supabase_admin
 
 
@@ -31,6 +32,7 @@ def sanitize_profile_data(data: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "email": str(data.get("email", "")).strip()[:150],
+        "contact_email": str(data.get("contact_email", "")).strip()[:254],
         "full_name": str(data.get("full_name", "")).strip()[:100],
         "username": str(data.get("username", "")).strip()[:50],
         "role_title": str(data.get("role_title", "")).strip()[:80],
@@ -42,10 +44,10 @@ def sanitize_profile_data(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _default_profile_payload(email: str) -> dict[str, Any]:
+def _default_profile_payload(email: str, full_name: str = "") -> dict[str, Any]:
     return {
         "email": email or "operator@pusher.local",
-        "full_name": "Pusher Operator",
+        "full_name": full_name.strip()[:100] or "Pusher Operator",
         "username": (email.split("@", 1)[0] if "@" in email else "operator")[:50],
         "role_title": "",
         "organization": "",
@@ -56,12 +58,12 @@ def _default_profile_payload(email: str) -> dict[str, Any]:
     }
 
 
-def get_or_create_profile(user_key: str, email: str = "operator@pusher.local") -> dict[str, Any]:
+def get_or_create_profile(user_key: str, email: str = "operator@pusher.local", full_name: str = "") -> dict[str, Any]:
     """Synchronous local_dev profile retrieval or default seed."""
     profile = db_get_profile(user_key)
     if profile:
         return profile
-    return db_save_profile(user_key, _default_profile_payload(email))
+    return db_save_profile(user_key, _default_profile_payload(email, full_name))
 
 
 def update_user_profile(user_key: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -70,19 +72,20 @@ def update_user_profile(user_key: str, data: dict[str, Any]) -> dict[str, Any]:
     sanitized = {field: value for field, value in sanitize_profile_data(data).items() if field in data}
     if "email" in sanitized and not sanitized["email"] and existing.get("email"):
         sanitized["email"] = existing["email"]
+    existing.pop("contact_email", None)
     return db_save_profile(user_key, {**existing, **sanitized})
 
 
-async def async_get_or_create_profile(user_key: str, email: str = "operator@pusher.local") -> dict[str, Any]:
+async def async_get_or_create_profile(user_key: str, email: str = "operator@pusher.local", full_name: str = "") -> dict[str, Any]:
     """Retrieve or seed the operator profile using Postgres when active, else local_dev fallback."""
     repo = get_postgres_repository()
     if repo is None:
-        return await run_db_write(get_or_create_profile, user_key=user_key, email=email)
+        return await run_db_write(get_or_create_profile, user_key=user_key, email=email, full_name=full_name)
 
     profile = await repo.get_profile(user_key)
     if profile:
         return profile
-    return await repo.save_profile(user_key, _default_profile_payload(email))
+    return await repo.save_profile(user_key, _default_profile_payload(email, full_name))
 
 
 async def async_update_user_profile(user_key: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -95,6 +98,7 @@ async def async_update_user_profile(user_key: str, data: dict[str, Any]) -> dict
     sanitized = {field: value for field, value in sanitize_profile_data(data).items() if field in data}
     if "email" in sanitized and not sanitized["email"] and existing.get("email"):
         sanitized["email"] = existing["email"]
+    existing.pop("contact_email", None)
     return await repo.save_profile(user_key, {**existing, **sanitized})
 
 
@@ -154,11 +158,16 @@ async def async_delete_operator_account(user_key: str) -> dict[str, Any]:
         engine = run_manager.get_owner_run(user_key)
         try:
             async with asyncio.timeout(15.0):
+                leases = production_leases()
+                if leases is not None:
+                    await leases.cancel(user_key)
                 if engine is not None:
                     await engine.emergency_stop("STOPPED (Account deletion)")
                     await engine.wait_until_done()
                 events = [*active_requests.get(user_key, ()), *(control.done for control in controls)]
                 await asyncio.gather(*(event.wait() for event in events))
+                while leases is not None and await leases.is_active(user_key):
+                    await asyncio.sleep(0.25)
         except TimeoutError as exc:
             await set_operator_deletion(user_key, pending=False)
             raise AccountDeletionError("Active operator work could not stop. Retry deletion shortly.") from exc

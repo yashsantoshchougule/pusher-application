@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { PGlite } from "../.audit-tools/node_modules/@electric-sql/pglite/dist/index.js";
 
 const migrations = new URL("../../../migrations/versions/", import.meta.url);
 const migration = async (name) => readFile(new URL(name + ".sql", migrations), "utf8");
+const migrationFiles = await readdir(migrations);
+const versions = migrationFiles.filter(name => name.endsWith(".up.sql")).sort().map(name => name.slice(0, -7));
+for (const version of versions) assert.ok(migrationFiles.includes(version + ".down.sql"), version);
 const tables = [
   "user_profiles", "active_target_state", "guard_generation_log", "issued_guards",
   "revoked_guard_ids", "traffic_config", "journey_configs", "journey_steps",
@@ -87,9 +90,64 @@ try {
   await database.query(clearGuard, ["fixture", "fixture", "guard-a"]);
   assert.deepEqual((await state()).rows, [{ guard_id: null, last_revoked_guard_id: "guard-a", project_name: "Current name" }]);
   assert.equal((await database.query(verifyGuard, proof)).rows.length, 0);
+
+  const later = versions.filter(version => version > "004_last_revoked_guard");
+  const quotaMigration = "009_load_test_starts";
+  for (const version of later) {
+    if (version === quotaMigration) {
+      await database.exec(`
+        INSERT INTO test_runs (run_id, user_id, timestamp, target_url, guard_id, mode,
+            target_vus, peak_vus, duration_sec, elapsed_sec, peak_rps, avg_rps,
+            p95_ms, error_pct, total_requests, status_2xx, status_429, status_5xx,
+            bytes_discarded_mb, ram_mb, verdict, status_label, knee_vus, knee_rps,
+            knee_p95_ms, bottleneck_summary, started_at, created_at, deleted_at)
+        SELECT run_id, 'fixture', '', 'https://example.invalid', 'guard-a', 'step_ramp',
+            1, 1, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'PASSED', 'PASSED', 0, 0, 0, '',
+            NOW() - run_age, EXTRACT(EPOCH FROM NOW()), NOW()
+        FROM (VALUES ('recent-run', INTERVAL '1 hour'), ('old-run', INTERVAL '25 hours')) AS runs(run_id, run_age);
+      `);
+    }
+    await database.exec(await migration(version + ".up"));
+  }
+  const quotaHistory = await database.query("SELECT run_id FROM load_test_starts WHERE user_id = 'fixture'");
+  assert.deepEqual(quotaHistory.rows, [{ run_id: "recent-run" }]);
+  const upgraded = await database.query(`
+    SELECT profile.contact_email, traffic.browser_simulation, traffic.p95_warn_only
+    FROM user_profiles AS profile LEFT JOIN traffic_config AS traffic USING (user_id)
+    WHERE profile.user_id = 'fixture'
+  `);
+  assert.equal(upgraded.rows[0].contact_email, "");
+  const schema = await database.query(`
+    SELECT table_name, column_name, column_default FROM information_schema.columns
+    WHERE table_schema = 'public' AND (table_name, column_name) IN (
+      ('traffic_config', 'browser_simulation'), ('traffic_config', 'p95_warn_only'),
+      ('test_runs', 'p95_sla_exceeded')
+    )
+  `);
+  assert.equal(schema.rows.length, 3);
+  const protectedTables = await database.query(`
+    SELECT c.relname, c.relrowsecurity FROM pg_class AS c
+    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname <> 'unrelated'
+  `);
+  for (const { relname, relrowsecurity } of protectedTables.rows) {
+    assert.ok(relrowsecurity, relname);
+    for (const role of roles) {
+      const { rows } = await database.query(
+        "SELECT has_table_privilege($1, $2, 'SELECT,INSERT,UPDATE,DELETE') AS allowed",
+        [role, relname],
+      );
+      assert.equal(rows[0].allowed, false, `${role} ${relname}`);
+    }
+  }
+  for (const version of [...later].reverse()) await database.exec(await migration(version + ".down"));
+  await assert.rejects(() => database.query("SELECT contact_email FROM user_profiles"), { code: "42703" });
+  for (const version of later) await database.exec(await migration(version + ".up"));
+  assert.equal((await database.query("SELECT contact_email FROM user_profiles")).rows[0].contact_email, "");
+  for (const version of [...later].reverse()) await database.exec(await migration(version + ".down"));
   await database.exec(await migration("004_last_revoked_guard.down"));
   await assert.rejects(state, { code: "42703" });
-  console.log("PostgreSQL migration, role privileges, ownership, and rollback verified.");
+  console.log(`PGlite checked ${versions.length} paired migrations, role privileges, ownership, and rollback.`);
   console.log("PostgreSQL Guard reservation and conditional state writes verified.");
 } finally {
   await database.close();

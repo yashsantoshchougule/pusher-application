@@ -20,6 +20,23 @@ http://{$PUSHER_DOMAIN}:8080 {
 		Strict-Transport-Security "max-age=31536000"
 	}
 
+	# Hosted/container verification proxy topology only (outside RampPilot's PC-based local execution path).
+	@load_node path /api/load/* /api/journey/dry-run /api/journey/dry-run/stop /api/traffic/config /api/system/limits /api/system/memory
+	handle @load_node {
+		reverse_proxy {$PUSHER_LOAD_UPSTREAM:backend:8000} {
+			header_down Cache-Control "no-store"
+		}
+	}
+	@account_deletion {
+		method DELETE
+		path /api/profile /api/profile/
+	}
+	handle @account_deletion {
+		reverse_proxy {$PUSHER_LOAD_UPSTREAM:backend:8000} {
+			header_down Cache-Control "no-store"
+		}
+	}
+
 	@backend path /api /api/* /healthz /readyz
 	handle @backend {
 		reverse_proxy backend:8000 {
@@ -31,7 +48,7 @@ http://{$PUSHER_DOMAIN}:8080 {
 		header Cache-Control "public, max-age=31536000, immutable"
 		file_server
 	}
-	@app_metadata path /pusher.webmanifest /pusher-192.png /pusher-512.png
+	@app_metadata path /pusher.webmanifest /pusher-192.png /pusher-512.png /pusher.ico /auth-art/*
 	handle @app_metadata {
 		file_server
 	}

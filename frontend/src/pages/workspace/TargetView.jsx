@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertOctagon, AlertTriangle, CheckCircle2, Clock, Download, Flame, Laptop, ShieldCheck } from 'lucide-react';
+import { AlertOctagon, AlertTriangle, Check, CheckCircle2, Clock, Copy, Download, Flame, Laptop, Save, ShieldCheck } from 'lucide-react';
 import { Feedback, Heading, useAction } from '../../components/ConsoleUI.jsx';
-import { api, downloadBlob, getDeviceId } from '../../lib/operatorApi.js';
-import { clockLabel, targetDraftForStatus } from '../../lib/consoleState.js';
+import { api, copyText, downloadBlob, getDeviceId, saveBlobAs } from '../../lib/operatorApi.js';
+import { clockLabel, GUARD_IMPORT_SNIPPET, targetDraftForStatus } from '../../lib/consoleState.js';
 import './TargetView.css';
 
 const REVOCATION_LABELS = {
@@ -12,7 +12,7 @@ const REVOCATION_LABELS = {
   SUPERSEDED: 'Revocation notice — replaced by a newer Guard',
 };
 
-const EMPTY_CHECK = { status: 'AWAITING URL', message: 'Enter your target URL to check DNS and destination policy.' };
+const EMPTY_CHECK = { status: 'EMPTY', message: 'Enter a target website or API endpoint to check DNS and destination policy.' };
 const PENDING_CHECK = { status: 'CHECKING', message: 'Checking URL and DNS…' };
 
 function TargetDnsStatus({ result, retry }) {
@@ -30,14 +30,14 @@ function TargetDnsStatus({ result, retry }) {
   );
 }
 
-export default function TargetView({ target, setTarget, targetDraft, setTargetDraft, sandbox, setSandbox, refreshTarget, guardSeconds, verified, showEdgeGuide }) {
+export default function TargetView({ target, setTarget, targetDraft, setTargetDraft, sandbox, setSandbox, refreshTarget, guardSeconds, verified }) {
   const [guardFile, setGuardFile] = useState(null);
-  const [probe, setProbe] = useState(null);
   const [project, setProject] = useState(null);
   const [metadata, setMetadata] = useState(null);
   const [checkedTarget, setCheckedTarget] = useState(null);
   const [retryCount, setRetryCount] = useState(0);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [copied, setCopied] = useState('');
   const externalDraft = useRef('');
   const action = useAction();
   const nameAction = useAction();
@@ -88,10 +88,9 @@ export default function TargetView({ target, setTarget, targetDraft, setTargetDr
   function toggleSandbox(event) {
     const enabled = event.target.checked;
     setCheckedTarget(null);
-    setProbe(null);
     if (enabled) externalDraft.current = targetDraft;
     setSandbox(enabled);
-    setTargetDraft(enabled ? target.sandbox_url : externalDraft.current || targetDraft);
+    setTargetDraft(enabled ? target.sandbox_url : externalDraft.current);
   }
 
   function saveProjectName() {
@@ -105,8 +104,30 @@ export default function TargetView({ target, setTarget, targetDraft, setTargetDr
     }, 'Project name saved.');
   }
 
+  const showSetupHelp = Boolean(target.guard_id && !target.is_sandbox);
+
+  useEffect(() => {
+    if (!copied) return undefined;
+    const timer = setTimeout(() => setCopied(''), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+
   function downloadGuard(file) {
     downloadBlob(new Blob([file.content], { type: 'text/plain' }), 'pusher_guard.py');
+  }
+
+  function replaceGuard(file) {
+    return action.run(
+      () => saveBlobAs(new Blob([file.content], { type: 'text/plain' }), 'pusher_guard.py'),
+      result => result === 'picked' ? 'Saved pusher_guard.py cleanly.' : result === 'downloaded' ? 'Downloaded pusher_guard.py.' : '',
+    );
+  }
+
+  function copyGuardValue(value, kind, successLabel) {
+    return action.run(async () => {
+      await copyText(value);
+      setCopied(kind);
+    }, successLabel);
   }
 
   function generate() {
@@ -144,24 +165,11 @@ export default function TargetView({ target, setTarget, targetDraft, setTargetDr
       try { await api('/api/target/kill', { method: 'POST' }); }
       finally {
         setGuardFile(null);
-        setProbe(null);
         setConfirmRevoke(false);
         await refreshTarget();
       }
     }, 'Guard revoked.');
   }
-
-  function showDiagnostics() {
-    if (!verifiedDraft) {
-      showEdgeGuide();
-      return;
-    }
-    void action.run(async () => {
-      const result = await api('/api/target/waf-probe', { method: 'POST', body: payload });
-      setProbe({ url: targetUrl, sandbox, result });
-    });
-  }
-  const diagnostics = verifiedDraft && probe?.url === targetUrl && probe.sandbox === sandbox ? probe.result : null;
 
   return (
     <div className="target-page">
@@ -174,7 +182,7 @@ export default function TargetView({ target, setTarget, targetDraft, setTargetDr
             <strong className="target-icon-label"><Clock size={15} aria-hidden="true" />Daily Guard quota</strong>
             <span className={'target-tag filled ' + (quotaDepleted ? 'failed' : 'passed')}>{remaining} / {target.daily_generations_max} remaining (24h limit)</span>
           </div>
-          <span className="target-device mono" title={deviceId}><Laptop size={14} aria-hidden="true" /><strong>Device lock</strong><span>{deviceId.slice(0, 16)}…</span></span>
+          <span className="target-device mono"><Laptop size={14} aria-hidden="true" /><strong>Device lock</strong><span className="word-break">{deviceId}</span></span>
         </div>
         <div className="target-registry mono"><span className="target-icon-label"><Flame size={14} aria-hidden="true" />Burn registry</span><span className="target-tag">{target.revoked_count} issued IDs burned</span></div>
       </div>
@@ -225,11 +233,31 @@ export default function TargetView({ target, setTarget, targetDraft, setTargetDr
               {target.checksum_sha256 && <p className="mono word-break">File SHA-256 · {target.checksum_sha256}</p>}
               {target.needs_guard_replacement && <p className="notice warning">Revoke this older Guard and download a replacement.</p>}
               {guardFile && guardFile.guard_id === target.guard_id ? (
-                <button type="button" className="target-download" onClick={() => downloadGuard(guardFile)}><Download size={15} />Download Guard again</button>
+                <div className="actions target-guard-actions">
+                  <button type="button" className="target-download" onClick={() => downloadGuard(guardFile)}><Download size={15} aria-hidden="true" />Download Guard again</button>
+                  <button type="button" className="target-guard-secondary" disabled={action.busy} onClick={() => replaceGuard(guardFile)}><Save size={15} aria-hidden="true" />Save / replace file</button>
+                  <button type="button" className="target-guard-secondary" disabled={action.busy} onClick={() => copyGuardValue(guardFile.content, 'code', 'Guard code copied.')}>
+                    {copied === 'code' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
+                    {copied === 'code' ? 'Copied code' : 'Copy Guard code'}
+                  </button>
+                </div>
               ) : (
                 <button type="button" className="target-download" disabled={Boolean(target.guard_id) || !canGenerate} onClick={generate}>
-                  <Download size={15} />{target.guard_id ? 'Revoke the active ID to download a replacement' : installLabel}
+                  <Download size={15} aria-hidden="true" />{target.guard_id ? 'Revoke the active ID to download a replacement' : installLabel}
                 </button>
+              )}
+              {showSetupHelp && (
+                <div className="target-snippet-box">
+                  <div className="section-title">
+                    <strong>Add to your Python app (FastAPI / Starlette / Flask)</strong>
+                    <button type="button" className="target-copy-snippet" disabled={action.busy} onClick={() => copyGuardValue(GUARD_IMPORT_SNIPPET, 'snippet', 'Setup snippet copied.')}>
+                      {copied === 'snippet' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                      {copied === 'snippet' ? 'Copied' : 'Copy snippet'}
+                    </button>
+                  </div>
+                  <p>Place the file in your project folder as <code>pusher_guard.py</code> (if your browser added <code>(1)</code> or <code>(12)</code>, rename it back to <code>pusher_guard.py</code>), then add:</p>
+                  <pre className="mono target-snippet-code"><code>{GUARD_IMPORT_SNIPPET}</code></pre>
+                </div>
               )}
             </section>
           )}
@@ -257,8 +285,7 @@ export default function TargetView({ target, setTarget, targetDraft, setTargetDr
           <section className="panel target-diagnostics">
             <h2>Target verification</h2>
             {!sandbox && <p>Install the current ownership Guard and verify it from Pusher. The target’s usual security checks still apply.</p>}
-            <button type="button" className="quiet" disabled={action.busy} onClick={showDiagnostics}>View edge diagnostics</button>
-            {diagnostics && <p role="status">{diagnostics.status_code ? `HTTP ${diagnostics.status_code} · ` : ''}{diagnostics.recommendation}</p>}
+            <a className="target-guide-link" href="#edge-diagnostics">View edge diagnostics</a>
           </section>
           {!sandbox && (
             <section className="panel target-invariants mono">

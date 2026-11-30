@@ -1,0 +1,27 @@
+# Hosted/container split-worker verification override only (outside RampPilot's PC-based local execution path).
+services:
+  load-worker:
+    build:
+      context: .
+      target: backend
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8000"
+      PUSHER_MODE: production
+      PUSHER_OFFLINE_DEV: "false"
+      ALLOWED_ORIGINS: '["https://${PUSHER_DOMAIN:?Set the console hostname}"]'
+      FORWARDED_ALLOW_IPS: 172.30.195.2
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    restart: unless-stopped
+    networks: [application]
+
+  console:
+    environment:
+      PUSHER_LOAD_UPSTREAM: load-worker:8000
+    depends_on:
+      load-worker:
+        condition: service_healthy

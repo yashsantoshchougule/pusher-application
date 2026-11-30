@@ -33,6 +33,7 @@ def isolated_part3_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(cfg_mod.settings, "database_path", db_file)
     monkeypatch.setattr(cfg_mod.settings, "offline_dev", False)
     monkeypatch.setattr(cfg_mod.settings, "supabase_url", "https://auth.example.invalid")
+    monkeypatch.setattr(cfg_mod.settings, "supabase_publishable_key", "")
     monkeypatch.setattr(cfg_mod.settings, "supabase_jwt_secret", "part3-test-hmac-secret-32-bytes-minimum")
     monkeypatch.setattr(jwks_verifier, "_expected_issuer", "https://auth.example.invalid/auth/v1")
     db_mod.init_local_sqlite_tables()
@@ -337,7 +338,7 @@ def test_full_guard_lifecycle_quota_kill_first_device_burn_and_isolation(
         assert g3.json()["daily_generations_used"] == 3
         assert client.post("/api/target/kill", headers={**alice, **dev_a}).status_code == 200
 
-        g4 = client.post("/api/target/generate-guard", headers={**alice, **dev_a}, json={"target_url": clean_url})
+        g4 = client.post("/api/target/generate-guard", headers={**alice, **dev_b}, json={"target_url": clean_url})
         assert g4.status_code == 429
 
         # Query secret never reached SQLite file on disk
@@ -386,3 +387,128 @@ def test_production_mode_locks_sandbox_and_dry_run_cancels_on_burn(
         assert val.status_code == 200
         assert val.json()["valid"] is False
         assert "local development" in val.json()["message"]
+
+
+def test_renamed_duplicate_guard_preserves_sha256_and_verifies_strictly(
+    isolated_part3_db: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(target_service, "resolve_addresses", AsyncMock(return_value=["93.184.216.34"]))
+    target_url = "https://target.example.invalid/health"
+    headers = {**_auth_headers("alice"), "X-Pusher-Device-ID": "DEV-ALICE-001"}
+
+    with TestClient(app) as client:
+        g1 = client.post("/api/target/generate-guard", headers=headers, json={"target_url": target_url})
+        assert g1.status_code == 200
+        assert client.post("/api/target/kill", headers=headers).status_code == 200
+
+        g2 = client.post("/api/target/generate-guard", headers=headers, json={"target_url": target_url})
+        assert g2.status_code == 200
+        g2_data = g2.json()
+
+        app_dir = tmp_path / "deployed_app"
+        app_dir.mkdir()
+        dup_path = app_dir / "pusher_guard (12).py"
+        dup_path.write_text(g2_data["content"], encoding="utf-8")
+        guard_path = dup_path.replace(app_dir / "pusher_guard.py")
+
+        spec = importlib.util.spec_from_file_location("pusher_guard", guard_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        target_app = FastAPI()
+        mod.setup_pusher_guard(target_app)
+
+        monkeypatch.setattr(
+            target_service,
+            "target_client",
+            lambda *a, **kw: httpx.AsyncClient(transport=httpx.ASGITransport(app=target_app)),
+        )
+        ver = client.post(
+            "/api/target/verify",
+            headers=headers,
+            json={"target_url": target_url, "guard_id": g2_data["guard_id"]},
+        )
+        assert ver.status_code == 200
+        assert ver.json()["is_verified"] is True
+
+        # Strict tamper check still rejects any modified file contents.
+        tampered = app_dir / "tampered_guard.py"
+        tampered.write_text(g2_data["content"] + "\n# tampered byte", encoding="utf-8")
+        tspec = importlib.util.spec_from_file_location("tampered_guard", tampered)
+        assert tspec and tspec.loader
+        tmod = importlib.util.module_from_spec(tspec)
+        with pytest.raises(RuntimeError, match="PUSHER GUARD LOCKED"):
+            tspec.loader.exec_module(tmod)
+
+
+def test_expired_48h_guard_auto_burns_on_generate_instead_of_409(
+    isolated_part3_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(target_service, "resolve_addresses", AsyncMock(return_value=["93.184.216.34"]))
+    target_url = "https://target.example.invalid/health"
+    headers = {**_auth_headers("alice"), "X-Pusher-Device-ID": "DEV-ALICE-001"}
+
+    with TestClient(app) as client:
+        g1 = client.post("/api/target/generate-guard", headers=headers, json={"target_url": target_url})
+        assert g1.status_code == 200
+        g1_id = g1.json()["guard_id"]
+
+        # Simulate > 48h elapsed before /status or /verify was called
+        conn = db_mod.get_sqlite_connection()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE active_target_state SET expires_at = ? WHERE user_id = ?;",
+                    (int(time.time()) - 60, "supabase:alice"),
+                )
+        finally:
+            conn.close()
+
+        g2 = client.post("/api/target/generate-guard", headers=headers, json={"target_url": target_url})
+        assert g2.status_code == 200
+        assert g2.json()["guard_id"] != g1_id
+        burned = db_mod.db_is_guard_burned(g1_id)
+        assert burned is not None
+        assert burned["burn_reason"] == "EXPIRED_48H"
+
+
+@pytest.mark.asyncio
+async def test_async_burn_guard_id_uses_async_active_target_without_sqlite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _PgRepo:
+        async def get_active_target(self, user_id: str):
+            return {"target_url": "https://api.example.com", "guard_id": "PG-EXP-1", "is_sandbox": False}
+
+        async def burn_guard(self, *, guard_id: str, burn_reason: str, creator_device_hash=None, offending_device_hash=None):
+            return {"guard_id": guard_id, "burn_reason": burn_reason}
+
+    monkeypatch.setattr(target_service, "get_postgres_repository", lambda: _PgRepo())
+    monkeypatch.setattr(
+        target_service,
+        "get_sqlite_connection",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("SQLite must not be hit in async Postgres mode")),
+    )
+    monkeypatch.setattr(
+        target_service,
+        "active_target",
+        lambda: (_ for _ in ()).throw(AssertionError("sync active_target() must not be called by async_burn_guard_id")),
+    )
+
+    owner_tok = target_service.request_owner.set("supabase:pg-alice")
+    scope_tok = target_service.target_scope.set(None)
+    try:
+        store = await target_service.async_active_target()
+        assert len(store.generation_timestamps) == 0
+
+        res = await target_service.async_burn_guard_id("PG-EXP-1", "EXPIRED_48H", "devhash")
+        assert res["burn_reason"] == "EXPIRED_48H"
+        assert "PG-EXP-1" in store.revoked_guard_ids
+        assert store.last_revoked_guard_id == "PG-EXP-1"
+        assert store.last_burn_reason == "EXPIRED_48H"
+    finally:
+        target_service.target_scope.reset(scope_tok)
+        target_service.request_owner.reset(owner_tok)

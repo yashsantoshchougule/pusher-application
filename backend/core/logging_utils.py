@@ -38,6 +38,7 @@ class JsonLogFormatter(logging.Formatter):
 
     _EXTRA_FIELDS = (
         "request_id", "user_id", "run_id", "method", "path", "status", "latency_ms", "error_type", "error_function",
+        "entry_id", "outcome", "event", "view",
     )
 
     def format(self, record: logging.LogRecord) -> str:

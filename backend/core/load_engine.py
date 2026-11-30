@@ -11,13 +11,15 @@ import multiprocessing
 import os
 import queue as thread_queue
 import time
+from types import SimpleNamespace
 from typing import Any
 import uuid
 
+from backend.core.config import settings
 from backend.core.circuit_breakers import BreakerState, evaluate_circuit_breakers
 from backend.core.crash_diagnosis import (
-    BUCKET_KEYS,
-    bucket_for_latency,
+    LatencyBin,
+    coarse_latency_distribution,
     compute_crash_diagnosis,
     histogram_percentile,
 )
@@ -25,9 +27,21 @@ from backend.core.database import (
     db_record_dlq,
     db_save_run,
     get_postgres_repository,
+    replay_pending_dlq,
 )
 from backend.core.db_async import run_db_write
-from backend.core.system_limits import BASE_ENGINE_RAM_MB, MAX_ERROR_PCT_CAP, MAX_P95_CEILING_MS, RAM_PER_VU_MB
+from backend.core.db_shared import target_template
+from backend.core.logging_utils import redact_sensitive_text
+from backend.core.system_limits import (
+    BASE_ENGINE_RAM_MB,
+    BROWSER_RAM_PER_VU_MB,
+    MAX_ERROR_PCT_CAP,
+    MAX_P95_CEILING_MS,
+    P95_SUSTAINED_BREACH_SEC,
+    RAM_PER_VU_MB,
+    ROLLING_BREAKER_WINDOW_SEC,
+)
+from backend.core.capacity import MILLISECOND_METRICS_SCOPE, detect_knee_of_curve
 from backend.core.worker_process import (
     DELTA_FLUSH_INTERVAL_SEC,
     PAUSE_LOOP_LAG_MS,
@@ -41,7 +55,7 @@ from backend.core.worker_process import (
 WS_QUEUE_MAXSIZE = 32
 DEFAULT_DISCONNECT_GRACE_SEC = 15.0
 EMERGENCY_STOP_TIMEOUT_SEC = 0.15
-ROLLING_WINDOW_SEC = 5.0
+ROLLING_WINDOW_SEC = ROLLING_BREAKER_WINDOW_SEC
 
 # Per-owner asyncio.Queue watchers for real-time WebSocket telemetry broadcast
 _WS_WATCHERS: dict[str, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
@@ -81,55 +95,16 @@ def broadcast_ws_telemetry(owner_id: str, payload: dict[str, Any]) -> None:
             pass
 
 
-def detect_knee_of_curve(
-    timeline_points: list[dict[str, Any]],
-    *,
-    p95_ceiling_ms: float,
-    max_error_pct: float,
-) -> dict[str, Any]:
-    """Summarize the fastest observed interval within the configured safety limits."""
-    observed = [point for point in timeline_points if point["active_vus"] > 0 and point["rps"] > 0]
-    stable = [point for point in observed if point["p95_ms"] <= p95_ceiling_ms and point["error_pct"] <= max_error_pct]
-    cliff = next((point for point in observed if point["p95_ms"] > p95_ceiling_ms or point["error_pct"] > max_error_pct), None)
-    if not stable:
-        return {
-            "knee_vus": 0,
-            "knee_rps": 0,
-            "knee_p95_ms": 0.0,
-            "linear_range": "",
-            "optimal_point": "",
-            "cliff_point": f"{cliff['active_vus']} VUs" if cliff else "",
-            "capacity_reason": "No sampled interval met both safety thresholds.",
-        }
-
-    best = max(stable, key=lambda p: (p["rps"], -p["active_vus"], -p["p95_ms"]))
-    knee_vus, knee_rps, knee_p95 = best["active_vus"], best["rps"], best["p95_ms"]
-    lowest = min(point["active_vus"] for point in stable)
-    return {
-        "knee_vus": knee_vus,
-        "knee_rps": knee_rps,
-        "knee_p95_ms": knee_p95,
-        "linear_range": f"{lowest}-{knee_vus} observed VUs" if lowest != knee_vus else f"{knee_vus} observed VUs",
-        "optimal_point": f"{knee_vus} VUs @ {knee_rps} RPS ({knee_p95:.0f} ms p95)",
-        "cliff_point": f"{int(cliff.get('active_vus') or 0)} VUs" if cliff else "Not observed",
-        "capacity_reason": (
-            "Highest observed throughput that met both safety thresholds."
-            if cliff is None
-            else f"Latency/error inflection appeared around {int(cliff.get('active_vus') or 0)} VUs."
-        ),
-    }
-
-
 class RollingMetricsWindow:
     """Sliding window of outcomes and bounded latency buckets for breaker checks."""
 
     def __init__(self, window_sec: float = ROLLING_WINDOW_SEC) -> None:
         self.window_sec = max(0.5, float(window_sec))
-        self._entries: deque[tuple[float, int, int, int, dict[str, int]]] = deque()
+        self._entries: deque[tuple[float, int, int, int, dict[LatencyBin, int]]] = deque()
         self.total = 0
         self.failed = 0
         self.timeouts = 0
-        self.buckets: dict[str, int] = {k: 0 for k in BUCKET_KEYS}
+        self.buckets: dict[LatencyBin, int] = {}
 
     def add_sample(
         self,
@@ -138,7 +113,7 @@ class RollingMetricsWindow:
         total: int,
         failed: int,
         timeouts: int,
-        bucket_counts: dict[str, int],
+        bucket_counts: dict[LatencyBin, int],
     ) -> None:
         if total <= 0:
             return
@@ -147,8 +122,7 @@ class RollingMetricsWindow:
         self.failed += failed
         self.timeouts += timeouts
         for k, v in bucket_counts.items():
-            if k in self.buckets:
-                self.buckets[k] += v
+            self.buckets[k] = self.buckets.get(k, 0) + v
         self.evict(ts)
 
     def evict(self, now: float) -> None:
@@ -159,8 +133,11 @@ class RollingMetricsWindow:
             self.failed = max(0, self.failed - f)
             self.timeouts = max(0, self.timeouts - to)
             for k, v in bmap.items():
-                if k in self.buckets:
-                    self.buckets[k] = max(0, self.buckets[k] - v)
+                remaining = self.buckets[k] - v
+                if remaining:
+                    self.buckets[k] = remaining
+                else:
+                    self.buckets.pop(k)
 
     def current_stats(self, now: float) -> dict[str, Any]:
         self.evict(now)
@@ -193,6 +170,8 @@ class LoadEngine:
         p95_ceiling_ms: float = 1500.0,
         request_timeout_sec: float = 5.0,
         cache_bust: bool = True,
+        browser_simulation: bool = False,
+        p95_warn_only: bool = False,
         use_journey: bool = False,
         journey_steps: list[dict[str, Any]] | None = None,
         use_multiprocess: bool | None = None,
@@ -218,6 +197,8 @@ class LoadEngine:
         self.effective_p95_ceiling_ms = min(float(self.p95_ceiling_ms), float(MAX_P95_CEILING_MS))
         self.request_timeout_sec = max(1.0, float(request_timeout_sec))
         self.cache_bust = bool(cache_bust)
+        self.browser_simulation = bool(browser_simulation)
+        self.p95_warn_only = bool(p95_warn_only)
         self.use_journey = bool(use_journey)
         self.journey_steps = list(journey_steps or [])
 
@@ -264,7 +245,7 @@ class LoadEngine:
         self.active_vus = 0
         self.peak_rps = 0
         self.max_latency_ms = 0.0
-        self.latency_buckets: dict[str, int] = {k: 0 for k in BUCKET_KEYS}
+        self.latency_buckets: dict[LatencyBin, int] = defaultdict(int)
         self.overflow_latencies: list[float] = []
         self.step_agg: dict[int, list[float]] = {}
         self.part_agg: dict[str, dict[str, Any]] = {}
@@ -272,13 +253,15 @@ class LoadEngine:
         self._last_second_recorded = -1
         self._status_revision = 0
         self.report_saved = False
+        self.report_save_failed = False
         self._second_requests = 0
         self._second_failed = 0
-        self._second_buckets: dict[str, int] = {k: 0 for k in BUCKET_KEYS}
+        self._second_buckets: dict[LatencyBin, int] = defaultdict(int)
 
         # Runtime primitives
         self._rolling = RollingMetricsWindow()
         self._breaker_state = BreakerState()
+        self._p95_exceeded_observed = False
         self._stop_requested = False
         self._finish_task: asyncio.Task[None] | None = None
         self._traffic_stopped = asyncio.Event()
@@ -290,6 +273,13 @@ class LoadEngine:
         self._mp_stop_event: Any = None
         self._mp_start_event: Any = None
         self._delta_queue: Any = None
+        self.lease_deadline: Any = None
+
+    def attach_lease(self, deadline: float) -> None:
+        if self.use_multiprocess:
+            self.lease_deadline = multiprocessing.get_context("spawn").Value("d", deadline)
+        else:
+            self.lease_deadline = SimpleNamespace(value=deadline)
 
     def start(self) -> None:
         """Launch worker shards, monitor loop, and 15-second disconnect guard watchdog."""
@@ -350,8 +340,10 @@ class LoadEngine:
             "guard_id": self.guard_id,
             "run_id": self.run_id,
             "guard_expires_at": self.guard_expires_at,
+            "lease_deadline": self.lease_deadline,
             "request_timeout_sec": self.request_timeout_sec,
             "cache_bust": self.cache_bust,
+            "browser_simulation": self.browser_simulation,
             "use_journey": self.use_journey,
             "journey_steps": self.journey_steps,
             "start_time": self.start_time,
@@ -392,6 +384,16 @@ class LoadEngine:
         if self._finish_task is not None:
             await asyncio.shield(self._finish_task)
 
+    def workers_healthy(self) -> bool:
+        if self.status != "RUNNING":
+            return True
+        if self._monitor_task is None or self._monitor_task.done():
+            return False
+        return not any(proc.exitcode not in (None, 0) for proc in self._processes) and not any(
+            task.done() and (task.cancelled() or task.exception() is not None)
+            for task in self._embedded_tasks
+        )
+
     def _schedule_finish(self) -> asyncio.Task[None]:
         if self._finish_task is None:
             if self.status == "RUNNING":
@@ -401,7 +403,7 @@ class LoadEngine:
 
     def _reap_processes(self) -> bool:
         """Join child workers off the event loop. Return whether any was forced to stop."""
-        deadline = time.monotonic() + (0.0 if self._stop_requested else 0.08)
+        deadline = time.monotonic() + (0.05 if self._stop_requested else 0.08)
         for proc in self._processes:
             proc.join(timeout=max(0.0, deadline - time.monotonic()))
         forced = [proc for proc in self._processes if proc.is_alive()]
@@ -464,15 +466,15 @@ class LoadEngine:
             self._worker_rss[int(delta["worker_id"])] = float(delta.get("rss_mb") or 0.0)
             self.last_rss_mb = max(50.0, sum(self._worker_rss.values()))
         else:
-            self.last_rss_mb = round(BASE_ENGINE_RAM_MB + RAM_PER_VU_MB * int(delta.get("active_vus") or 0), 2)
+            per_vu_mb = BROWSER_RAM_PER_VU_MB if self.browser_simulation else RAM_PER_VU_MB
+            self.last_rss_mb = round(BASE_ENGINE_RAM_MB + per_vu_mb * int(delta.get("active_vus") or 0), 2)
         self.loop_lag_ms = max(self.loop_lag_ms, float(delta.get("loop_lag_ms") or 0.0))
 
-        delta_buckets: dict[str, int] = {}
+        delta_buckets: dict[LatencyBin, int] = {}
         for k, v in delta.get("latency_buckets") or ():
-            if k in self.latency_buckets:
-                val = int(v)
-                self.latency_buckets[k] += val
-                delta_buckets[k] = val
+            val = int(v)
+            self.latency_buckets[k] += val
+            delta_buckets[k] = val
 
         overflow_remaining = 1000 - len(self.overflow_latencies)
         if overflow_remaining > 0:
@@ -489,13 +491,15 @@ class LoadEngine:
             idx = int(idx_raw)
             cur = self.step_agg.get(idx)
             if cur is None:
-                self.step_agg[idx] = [float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]), float(vals[4])]
+                self.step_agg[idx] = list(vals)
             else:
                 cur[0] += float(vals[0])
                 cur[1] += float(vals[1])
                 cur[2] += float(vals[2])
                 cur[3] = min(cur[3], float(vals[3]))
                 cur[4] = max(cur[4], float(vals[4]))
+                if vals[6] > cur[6]:
+                    cur[5:7] = vals[5:7]
 
         for pkey, pdelta in (delta.get("part_deltas") or {}).items():
             agg = self.part_agg.get(pkey)
@@ -508,7 +512,7 @@ class LoadEngine:
                     "failed": 0,
                     "lat_sum": 0.0,
                     "lat_count": 0,
-                    "buckets": {k: 0 for k in BUCKET_KEYS},
+                    "buckets": defaultdict(int),
                     "codes": defaultdict(int),
                     "first_err_sec": None,
                     "first_err_vus": None,
@@ -519,8 +523,7 @@ class LoadEngine:
             agg["lat_sum"] += float(pdelta["lat_sum"])
             agg["lat_count"] += int(pdelta["lat_count"])
             for bk, bv in pdelta.get("buckets") or ():
-                if bk in agg["buckets"]:
-                    agg["buckets"][bk] += int(bv)
+                agg["buckets"][bk] += int(bv)
             for ck, cv in (pdelta.get("codes") or {}).items():
                 agg["codes"][ck] += int(cv)
             if pdelta.get("first_err_sec") is not None:
@@ -584,6 +587,8 @@ class LoadEngine:
                 self.peak_vus = max(self.peak_vus, self.active_vus)
 
                 rolling = self._rolling.current_stats(now)
+                if rolling["total"] > 0:
+                    self._p95_sla_exceeded(rolling["p95_ms"])
                 verdict, trip_reason = evaluate_circuit_breakers(
                     self._breaker_state,
                     sorted(samples, key=lambda sample: sample["ts"]),
@@ -595,6 +600,7 @@ class LoadEngine:
                     rolling_p95_ms=rolling["p95_ms"],
                     max_error_pct=self.effective_max_error_pct,
                     p95_ceiling_ms=self.effective_p95_ceiling_ms,
+                    warn_on_p95=self.p95_warn_only,
                 )
                 if verdict and trip_reason:
                     await self.emergency_stop(trip_reason)
@@ -627,6 +633,8 @@ class LoadEngine:
             self.peak_rps = max(self.peak_rps, rps)
             err_pct = round((self._second_failed / rps) * 100.0, 1) if rps > 0 else 0.0
             sec_p95 = histogram_percentile(self._second_buckets, 95.0) if rps > 0 else 0.0
+            if rps > 0 and self.effective_p95_ceiling_ms > 0 and sec_p95 > self.effective_p95_ceiling_ms:
+                self._p95_exceeded_observed = True
             self.timeline_points.append({
                 "sec": self._last_second_recorded,
                 "active_vus": self.active_vus,
@@ -637,7 +645,26 @@ class LoadEngine:
         self._last_second_recorded = sec
         self._second_requests = 0
         self._second_failed = 0
-        self._second_buckets = {k: 0 for k in BUCKET_KEYS}
+        self._second_buckets.clear()
+
+    def _step_metrics(self) -> list[dict[str, Any]]:
+        rows = []
+        for idx, vals in sorted(self.step_agg.items()):
+            total = int(vals[0])
+            step = self.journey_steps[idx]
+            rows.append({
+                "step_order": idx + 1,
+                "name": redact_sensitive_text(str(step.get("name") or f"Step {idx + 1}"))[:80],
+                "method": step.get("method", "GET"),
+                "path": target_template(step.get("path") or "/")[:256],
+                "total": total,
+                "failed": int(vals[1]),
+                "avg_ms": round(vals[2] / total, 1) if total else 0.0,
+                "min_ms": round(vals[3], 1),
+                "max_ms": round(vals[4], 1),
+                "last_status": int(vals[5]) or None,
+            })
+        return rows
 
     async def _finish_run(self) -> None:
         if self._watchdog_task is not None:
@@ -692,24 +719,6 @@ class LoadEngine:
             p95_ceiling_ms=self.effective_p95_ceiling_ms,
             max_error_pct=self.effective_max_error_pct,
         )
-
-        step_metrics: list[dict[str, Any]] = []
-        for idx, vals in sorted(self.step_agg.items()):
-            tot = int(vals[0])
-            fail = int(vals[1])
-            avg_ms = round(vals[2] / tot, 1) if tot > 0 else 0.0
-            step_meta = self.journey_steps[idx] if idx < len(self.journey_steps) else {}
-            step_metrics.append({
-                "step_order": idx + 1,
-                "name": step_meta.get("name", f"Step {idx + 1}"),
-                "method": step_meta.get("method", "GET"),
-                "path": str(step_meta.get("path") or "/").split("?", 1)[0],
-                "total": tot,
-                "failed": fail,
-                "avg_ms": avg_ms,
-                "min_ms": round(vals[3], 1),
-                "max_ms": round(vals[4], 1),
-            })
 
         part_breakdown: list[dict[str, Any]] = []
         for pdata in self.part_agg.values():
@@ -778,6 +787,9 @@ class LoadEngine:
             "ram_limit_mb": self.ram_limit_mb,
             "request_timeout_sec": self.request_timeout_sec,
             "cache_bust": self.cache_bust,
+            "browser_simulation": self.browser_simulation,
+            "p95_warn_only": self.p95_warn_only,
+            "p95_sla_exceeded": self._p95_sla_exceeded(p95_ms),
             "use_journey": self.use_journey,
             "is_sandbox": self.is_sandbox,
             "bytes_discarded_mb": bytes_mb,
@@ -798,9 +810,9 @@ class LoadEngine:
             "timeline_points": self.timeline_points,
             "started_at": datetime.fromtimestamp(self.start_time, tz=timezone.utc).isoformat() if self.start_time else None,
             "ended_at_iso": datetime.fromtimestamp(self.end_time, tz=timezone.utc).isoformat(),
-            "metrics_scope": "whole_run",
+            "metrics_scope": MILLISECOND_METRICS_SCOPE,
             "capacity_checked": knee["knee_vus"] > 0,
-            "step_metrics": step_metrics,
+            "step_metrics": self._step_metrics(),
             "failure_breakdown": part_breakdown,
             "crash_summary": crash_summary,
             "latency_breakdown": {
@@ -809,7 +821,7 @@ class LoadEngine:
                     for percentile in (50, 90, 95, 99)
                 },
                 "max_ms": self.max_latency_ms,
-                "buckets": self.latency_buckets,
+                "buckets": coarse_latency_distribution(self.latency_buckets),
             },
         }
 
@@ -817,11 +829,18 @@ class LoadEngine:
             repo = get_postgres_repository()
             if repo is None:
                 await run_db_write(db_save_run, run_payload, self.owner_id)
+            elif self.lease_deadline is not None:
+                await repo.save_run(run_payload, self.owner_id, require_lease=True)
             else:
                 await repo.save_run(run_payload, self.owner_id)
             self.report_saved = True
         except Exception as exc:
-            # Clause #25: enqueue persistence failures to DLQ without breaking engine teardown
+            self.report_save_failed = True
+            # Clause #25: enqueue sanitized persistence failures to DLQ without leaking target_query or blocking teardown
+            dlq_payload = {
+                **run_payload,
+                "target_url": target_template(run_payload.get("target_url")),
+            }
             try:
                 repo = get_postgres_repository()
                 if repo is None:
@@ -830,7 +849,7 @@ class LoadEngine:
                         "test_run",
                         self.run_id,
                         self.owner_id,
-                        run_payload,
+                        dlq_payload,
                         type(exc).__name__,
                     )
                 else:
@@ -838,25 +857,39 @@ class LoadEngine:
                         "test_run",
                         self.run_id,
                         self.owner_id,
-                        run_payload,
+                        dlq_payload,
                         type(exc).__name__,
+                        **({"require_lease": True} if self.lease_deadline is not None else {}),
                     )
             except Exception:
                 pass
         finally:
-            broadcast_ws_telemetry(self.owner_id, self.snapshot())
+            broadcast_ws_telemetry(self.owner_id, self.snapshot(include_timeline=True))
+            if self.report_saved:
+                try:
+                    await replay_pending_dlq(limit=10)
+                except Exception:
+                    pass
             if self.on_finish is not None:
                 try:
                     await self.on_finish()
                 except Exception:
                     pass
 
-    def snapshot(self) -> dict[str, Any]:
+    def _p95_sla_exceeded(self, p95_ms: float) -> bool:
+        if self._breaker_state.p95_over_ceiling_ever or self._p95_exceeded_observed:
+            return True
+        if self.total_requests > 0 and self.effective_p95_ceiling_ms > 0 and p95_ms > self.effective_p95_ceiling_ms:
+            self._p95_exceeded_observed = True
+            return True
+        return False
+
+    def snapshot(self, *, include_timeline: bool = False) -> dict[str, Any]:
         """Return compact live telemetry state snapshot suitable for WebSocket/HTTP streaming."""
         now = time.time() if self.status == "RUNNING" else (self.end_time or time.time())
         elapsed = round(max(0.0, now - self.start_time), 2) if self.start_time else 0.0
         rolling = self._rolling.current_stats(time.time())
-        p95 = rolling["p95_ms"] or histogram_percentile(self.latency_buckets, 95.0, self.overflow_latencies)
+        p95 = rolling["p95_ms"] if rolling["total"] else histogram_percentile(self.latency_buckets, 95.0, self.overflow_latencies)
         rps = int(round(rolling["total"] / min(ROLLING_WINDOW_SEC, max(1.0, elapsed)))) if self.status == "RUNNING" else 0
         err_pct = (
             round((self.failed_requests / self.total_requests) * 100.0, 1)
@@ -864,11 +897,16 @@ class LoadEngine:
             else 0.0
         )
         self._status_revision += 1
+        first_failure = min(
+            (part["first_err_sec"] for part in self.part_agg.values() if part["first_err_sec"] is not None),
+            default=None,
+        )
         return {
             "run_id": self.run_id,
             "status_revision": self._status_revision,
             "started_at": self.start_time,
             "report_saved": self.report_saved,
+            "report_save_failed": self.report_save_failed,
             "status": self.status,
             "verdict": self.verdict,
             "status_label": self.status_label,
@@ -879,6 +917,15 @@ class LoadEngine:
             "project_name": self.project_name,
             "effective_p95_ceiling_ms": self.effective_p95_ceiling_ms,
             "effective_max_error_pct": self.effective_max_error_pct,
+            "browser_simulation": self.browser_simulation,
+            "p95_warn_only": self.p95_warn_only,
+            "p95_sla_exceeded": self._p95_sla_exceeded(p95),
+            "p95_breach_sec": (
+                round(max(0.0, time.time() - self._breaker_state.p95_breach_since), 1)
+                if self.status == "RUNNING" and self._breaker_state.p95_breach_since is not None
+                else 0.0
+            ),
+            "p95_sustained_sec": P95_SUSTAINED_BREACH_SEC,
             "is_sandbox": self.is_sandbox,
             "active_vus": self.active_vus,
             "target_vus": self.target_vus,
@@ -893,14 +940,33 @@ class LoadEngine:
             "status_4xx": self.status_4xx,
             "status_429": self.status_429,
             "status_5xx": self.status_5xx,
+            "status_other": self.status_other,
             "timeout_count": self.timeout_count,
             "network_error_count": self.network_error_count,
+            "first_failure_second": first_failure,
             "successful_journeys": self.successful_journeys,
+            "step_metrics": self._step_metrics(),
             "bytes_discarded_mb": round(self.bytes_discarded / (1024.0 * 1024.0), 3),
             "cache_hit_pct": round((self.cache_hit_count / self.total_requests) * 100.0, 1) if self.total_requests else 0.0,
             "cdn_cache_warning": self.total_requests >= 20 and self.cache_hit_count * 2 > self.total_requests,
             "ram_mb": self.last_rss_mb,
-            "ram_measurement": "worker_rss" if self.use_multiprocess else "estimated",
+            "ram_measurement": "worker_rss" if self.use_multiprocess and any(self._worker_rss.values()) else "estimated",
+            "execution_location": settings.execution_location,
+            **(
+                {
+                    "coordinator_pid": os.getpid(),
+                    "worker_mode": "multiprocess" if self.use_multiprocess else "shared_process",
+                    "worker_pids": (
+                        [proc.pid for proc in self._processes if getattr(proc, "pid", None)]
+                        if self.use_multiprocess
+                        else [os.getpid()]
+                    ),
+                }
+                if not settings.is_production
+                else {}
+            ),
             "loop_lag_ms": self.loop_lag_ms,
             "scaling_paused": self.scaling_paused,
+            "timeline_point": self.timeline_points[-1] if self.timeline_points else None,
+            **({"timeline_points": self.timeline_points[-120:]} if include_timeline else {}),
         }
